@@ -15,6 +15,27 @@ SCOPE = {"type":"object","properties":{"queue_id":{"type":"string","enum":[QUEUE
 PAYLOAD = {"type":"object","properties":{"queue_id":{"type":"string","enum":[QUEUE]},"task_id":{"type":"string","pattern":r"^probe-[a-z0-9]{8,32}$"},"kind":{"type":"string","enum":["connectivity_probe"]}},"required":["queue_id","task_id","kind"],"additionalProperties":False}
 CAT = {"name":EVENT,"description":"A synthetic connectivity-test record is ready in the owner's private test queue.","delivery":["webhook"],"inputSchema":SCOPE,"payloadSchema":PAYLOAD}
 TOOL = {"name":"get_test_task","description":"Read a synthetic connectivity test record by its id. Never executes tasks.","inputSchema":{"type":"object","properties":{"task_id":PAYLOAD["properties"]["task_id"]},"required":["task_id"],"additionalProperties":False},"annotations":{"readOnlyHint":True,"openWorldHint":False}}
+
+# Separate proposal channel. The original connectivity-probe catalog/schema stays unchanged.
+PROPOSAL_EVENT="task.proposed"
+PROPOSAL_QUEUE="owner-proposals"
+PTID=re.compile(r"task-[a-f0-9]{32}\Z",re.ASCII)
+KEY=re.compile(r"[A-Za-z0-9_.:-]{4,96}\Z",re.ASCII)
+SOURCES=("manual","codex","anti","orca")
+MAX_DESCRIPTION_BYTES=4096
+MAX_PROPOSALS=1000
+PROPOSAL_SCOPE={"type":"object","properties":{"queue_id":{"type":"string","enum":[PROPOSAL_QUEUE]}},"required":["queue_id"],"additionalProperties":False}
+PROPOSAL_PAYLOAD={"type":"object","properties":{"queue_id":{"type":"string","enum":[PROPOSAL_QUEUE]},"task_id":{"type":"string","pattern":r"^task-[a-f0-9]{32}$"},"kind":{"type":"string","enum":["task_proposal"]}},"required":["queue_id","task_id","kind"],"additionalProperties":False}
+PROPOSAL_CAT={"name":PROPOSAL_EVENT,"description":"A local, untrusted task proposal is ready for owner review. It does not authorize execution.","delivery":["webhook"],"inputSchema":PROPOSAL_SCOPE,"payloadSchema":PROPOSAL_PAYLOAD}
+PROPOSAL_TOOL={"name":"get_task_proposal","description":"Read one bounded untrusted proposal previously emitted to the owner's active private task subscription. A source label is not verified identity. Never executes tasks or grants authorization.","inputSchema":{"type":"object","properties":{"task_id":PROPOSAL_PAYLOAD["properties"]["task_id"]},"required":["task_id"],"additionalProperties":False},"annotations":{"readOnlyHint":True,"openWorldHint":False}}
+QUEUES={EVENT:QUEUE,PROPOSAL_EVENT:PROPOSAL_QUEUE}
+def proposal_input(source,text,key):
+    if source not in SOURCES or not isinstance(text,str) or not text.strip() or any(ord(c)<32 and c not in "\n\t" for c in text) or any(0xd800<=ord(c)<=0xdfff or ord(c)==127 for c in text): invalid()
+    if len(text.encode("utf-8"))>MAX_DESCRIPTION_BYTES or not isinstance(key,str) or not KEY.fullmatch(key): invalid()
+    return source,text,key
+def proposal_id(source,key):
+    return "task-"+hashlib.sha256(blob([source,key])).hexdigest()[:32]
+
 def blob(x): return json.dumps(x,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False).encode()
 def stamp(sec): return datetime.datetime.fromtimestamp(sec,datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00","Z")
 def token(): return secrets.token_urlsafe(32)
@@ -145,14 +166,15 @@ def dpapi(raw,unlock=False):
     finally:
         free=ctypes.WinDLL("kernel32").LocalFree; free.argtypes=[ctypes.c_void_p]; free.restype=ctypes.c_void_p; free(result.pbData)
 def validate_p(p,has_key):
-    if not isinstance(p,dict) or p.get("name")!=EVENT or p.get("arguments")!={"queue_id":QUEUE}: invalid()
+    if not isinstance(p,dict) or not isinstance(p.get("name"),str) or p["name"] not in QUEUES or p.get("arguments")!={"queue_id":QUEUES[p["name"]]}: invalid()
     d=p.get("delivery")
     if not isinstance(d,dict) or d.get("mode")!="webhook" or not isinstance(d.get("url"),str): invalid()
-    h,_=address(d["url"])
+    h,route=address(d["url"])
+    if p["name"]==PROPOSAL_EVENT and (h!=OPENAI_WEBHOOK_HOST or not re.fullmatch(r"/webhook/mcp-events/[A-Za-z0-9_-]{16,128}",route,re.ASCII)): callback_fail("proposal_callback_not_allowed")
     if has_key: signing_key(d.get("secret"))
     return d,h
 def sid_of(p):
-    return "sub_"+hashlib.sha256(blob([PRINCIPAL,EVENT,p["arguments"],p["delivery"]["url"]])).hexdigest()[:40]
+    return "sub_"+hashlib.sha256(blob([PRINCIPAL,p["name"],p["arguments"],p["delivery"]["url"]])).hexdigest()[:40]
 class Service:
     def __init__(self,db,seal=lambda v:dpapi(v),unseal=lambda v:dpapi(v,True),sender=direct_post,now=time.time,nonce=token):
         self.db=sqlite3.connect(db,isolation_level=None,check_same_thread=False,timeout=5)
@@ -162,6 +184,7 @@ class Service:
           CREATE TABLE IF NOT EXISTS cfg(k TEXT PRIMARY KEY,v BLOB NOT NULL);
           CREATE TABLE IF NOT EXISTS subs(id TEXT PRIMARY KEY, owner TEXT,queue TEXT,host TEXT,creds BLOB,until REAL,verified REAL);
           CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, eid TEXT UNIQUE, at REAL);
+          CREATE TABLE IF NOT EXISTS proposals(id TEXT PRIMARY KEY,eid TEXT UNIQUE,at REAL,data BLOB,read_at REAL);
           CREATE TABLE IF NOT EXISTS outbox(eid TEXT,sid TEXT,state TEXT,tries INTEGER,due REAL,PRIMARY KEY(eid,sid));
         """)
         self.callback_proxy_port=0; self.lock=threading.RLock(); self.seal=seal; self.unseal=unseal; self.sender=sender; self.now=now; self.nonce=nonce
@@ -194,6 +217,8 @@ class Service:
         with self.lock:
             if self.get("approved")!=host:
                 self.set("requested_host",host); callback_fail("destination_not_approved")
+            if p["name"]==PROPOSAL_EVENT and self.db.execute("SELECT 1 FROM subs WHERE owner=? AND queue=? AND id<>? AND until>? AND host=?",(PRINCIPAL,PROPOSAL_QUEUE,s,now,host)).fetchone():
+                raise Err(-32001,"proposal_subscription_exists_stop_previous_first")
             old=self.db.execute("SELECT * FROM subs WHERE id=? AND owner=?",(s,PRINCIPAL)).fetchone()
             bag=json.loads(self.unseal(old["creds"])) if old else {}
             unexpired=bool(old and old["until"]>now)
@@ -212,7 +237,7 @@ class Service:
             else: previous=bag.get("previous") if unexpired else None
             creds=self.seal(blob({"url":d["url"],"key":d["secret"],"previous":previous}))
             exp=self.now()+duration
-            self.db.execute("INSERT OR REPLACE INTO subs VALUES(?,?,?,?,?,?,?)",(s,PRINCIPAL,QUEUE,host,creds,exp,verified))
+            self.db.execute("INSERT OR REPLACE INTO subs VALUES(?,?,?,?,?,?,?)",(s,PRINCIPAL,QUEUES[p["name"]],host,creds,exp,verified))
             return {"id":s,"refreshBefore":stamp(exp),"cursor":None,"truncated":False}
     def unsub(self,p):
         validate_p(p,False); s=sid_of(p)
@@ -233,6 +258,58 @@ class Service:
                 self.db.execute("COMMIT")
             except BaseException: self.db.execute("ROLLBACK"); raise
             return {"event_id":eid,"new":True}
+
+    def propose(self,p):
+        if set(p)!={"source","description","idempotency_key"}: invalid()
+        source,text,key=proposal_input(p["source"],p["description"],p["idempotency_key"])
+        tid=proposal_id(source,key)
+        payload={"source_label":source,"untrusted_description":text}
+        with self.lock:
+            old=self.db.execute("SELECT * FROM proposals WHERE id=?",(tid,)).fetchone()
+            if old:
+                if json.loads(self.unseal(old["data"]))!=payload: raise Err(-32001,"idempotency_conflict")
+                return {**self.proposal_status(tid),"new":False}
+            if self.db.execute("SELECT count(*) FROM proposals").fetchone()[0]>=MAX_PROPOSALS: raise Err(-32002,"proposal_queue_full")
+            eid="evt_"+uuid.uuid4().hex; now=self.now()
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                self.db.execute("INSERT INTO proposals VALUES(?,?,?,?,NULL)",(tid,eid,now,self.seal(blob(payload))))
+                self.db.execute("INSERT INTO outbox SELECT ?,id,'pending',0,? FROM subs WHERE queue=? AND owner=? AND until>? AND host=?",(eid,now,PROPOSAL_QUEUE,PRINCIPAL,now,self.get("approved")))
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK"); raise
+            return {**self.proposal_status(tid),"new":True}
+    def proposal_status(self,tid):
+        if not isinstance(tid,str) or not PTID.fullmatch(tid): invalid()
+        with self.lock:
+            row=self.db.execute("SELECT id,eid,at,read_at FROM proposals WHERE id=?",(tid,)).fetchone()
+            if not row: raise Err(-32004,"proposal_not_found")
+            counts=dict(self.db.execute("SELECT state,count(*) FROM outbox WHERE eid=? GROUP BY state",(row["eid"],)))
+            return {"task_id":tid,"event_id":row["eid"],"local_received":True,"created_at":stamp(row["at"]),
+                    "event_delivery":counts or {"not_scheduled_no_subscription":1},
+                    "mcp_read_observed":row["read_at"] is not None,"mcp_first_read_at":stamp(row["read_at"]) if row["read_at"] is not None else None,
+                    "authorization":"requires_owner_confirmation_or_existing_scoped_approval","completion":"not_tracked"}
+    def list_proposals(self,limit):
+        if type(limit) is not int or not 1<=limit<=50: invalid()
+        with self.lock:
+            rows=self.db.execute("SELECT id FROM proposals ORDER BY at DESC,id DESC LIMIT ?",(limit,)).fetchall()
+            return {"tasks":[self.proposal_status(r[0]) for r in rows]}
+    def read_proposal(self,tid):
+        with self.lock:
+            # A private user account must have explicitly created a matching, verified live subscription.
+            # A task that was never delivered/attempted through it remains local-only.
+            r=self.db.execute("""SELECT p.* FROM proposals p WHERE p.id=? AND EXISTS(
+                SELECT 1 FROM outbox o JOIN subs s ON s.id=o.sid
+                WHERE o.eid=p.eid AND o.tries>0 AND o.state IN ('attempting','received','pending','exhausted')
+                  AND s.owner=? AND s.queue=? AND s.host=? AND s.until>?)""",
+                (tid,PRINCIPAL,PROPOSAL_QUEUE,self.get("approved"),self.now())).fetchone()
+            if not r: return None
+            payload=json.loads(self.unseal(r["data"]))
+            self.db.execute("UPDATE proposals SET read_at=COALESCE(read_at,?) WHERE id=?",(self.now(),tid))
+            return {"task_id":tid,"kind":"task_proposal","source_label_verified":False,
+                    "authorization":"requires_owner_confirmation_or_existing_scoped_approval",
+                    "completion":"not_tracked",**payload}
+
     def step(self):
         with self.lock:
             now=self.now(); row=self.db.execute("SELECT * FROM outbox WHERE state='pending' AND due<=? ORDER BY due LIMIT 1",(now,)).fetchone()
@@ -241,8 +318,18 @@ class Service:
             sub=self.db.execute("SELECT * FROM subs WHERE id=? AND owner=? AND host=? AND until>?",(s,PRINCIPAL,self.get("approved"),now)).fetchone()
             def done(state,due=0): self.db.execute("UPDATE outbox SET state=?,tries=?,due=? WHERE eid=? AND sid=?",(state,n,due,e,s))
             if not sub: done("cancelled"); return True
-            bag=json.loads(self.unseal(sub["creds"])); job=self.db.execute("SELECT * FROM jobs WHERE eid=?",(e,)).fetchone()
-            data={"eventId":e,"name":EVENT,"timestamp":stamp(job["at"]),"cursor":None,"data":{"queue_id":QUEUE,"task_id":job["id"],"kind":"connectivity_probe"}}
+            bag=json.loads(self.unseal(sub["creds"]))
+            if sub["queue"]==QUEUE:
+                job=self.db.execute("SELECT id,at FROM jobs WHERE eid=?",(e,)).fetchone()
+                event,queue,kind=EVENT,QUEUE,"connectivity_probe"
+            elif sub["queue"]==PROPOSAL_QUEUE:
+                job=self.db.execute("SELECT id,at FROM proposals WHERE eid=?",(e,)).fetchone()
+                event,queue,kind=PROPOSAL_EVENT,PROPOSAL_QUEUE,"task_proposal"
+            else:
+                done("cancelled"); return True
+            if not job:
+                done("cancelled"); return True
+            data={"eventId":e,"name":event,"timestamp":stamp(job["at"]),"cursor":None,"data":{"queue_id":queue,"task_id":job["id"],"kind":kind}}
             old=bag.get("previous"); keys=[bag["key"]]+([old[0]] if old and old[1]>now else [])
             b,h=signed(keys,e,s,data,now)
             # Reserve first. If the process dies between send and receipt, no blind resend on restart.
@@ -260,21 +347,26 @@ class Service:
             return True
     def status(self):
         with self.lock:
-            return {"callback_transport":"trusted_openai_proxy" if self.callback_proxy_port else "direct","callback_proxy_port":self.callback_proxy_port or None,"callback_host":self.get("approved") or None,"requested_host":self.get("requested_host") or None,"active_subscriptions":self.db.execute("SELECT count(*) FROM subs WHERE until>? AND host=?",(self.now(),self.get("approved"))).fetchone()[0],"webhook_status":dict(self.db.execute("SELECT state,count(*) FROM outbox GROUP BY state"))}
+            return {"service_version":"0.2.0","proposal_queue":PROPOSAL_QUEUE,"callback_transport":"trusted_openai_proxy" if self.callback_proxy_port else "direct","callback_proxy_port":self.callback_proxy_port or None,"callback_host":self.get("approved") or None,"requested_host":self.get("requested_host") or None,"active_subscriptions":self.db.execute("SELECT count(*) FROM subs WHERE until>? AND host=?",(self.now(),self.get("approved"))).fetchone()[0],"webhook_status":dict(self.db.execute("SELECT state,count(*) FROM outbox GROUP BY state"))}
     def rpc(self,m,p):
         if not isinstance(p,dict): invalid()
-        if m=="initialize": return {"protocolVersion":VERSION,"capabilities":{"tools":{},"events":{}},"serverInfo":{"name":"Dot Task Events (private probe)","version":"0.1.0"}}
+        if m=="initialize": return {"protocolVersion":VERSION,"capabilities":{"tools":{},"events":{}},"serverInfo":{"name":"Dot Task Events (private owner proposals)","version":"0.2.0"}}
         if m=="ping": return {}
         if m in ("events/list","tools/list"):
             if p.get("cursor") is not None: invalid()
-            return {"events":[CAT]} if m=="events/list" else {"tools":[TOOL]}
+            return {"events":[CAT,PROPOSAL_CAT]} if m=="events/list" else {"tools":[TOOL,PROPOSAL_TOOL]}
         if m=="events/subscribe": return self.sub(p)
         if m=="events/unsubscribe": return self.unsub(p)
         if m=="tools/call":
             a=p.get("arguments"); tid=a.get("task_id") if isinstance(a,dict) else None
-            if p.get("name")!="get_test_task" or not isinstance(tid,str) or not TID.fullmatch(tid) or set(a)!={"task_id"}: invalid()
-            with self.lock: found=self.db.execute("SELECT 1 FROM jobs WHERE id=?",(tid,)).fetchone()
-            record={"task_id":tid,"kind":"connectivity_probe","state":"ready"} if found else {"status":"not_found"}
+            if not isinstance(tid,str) or set(a)!={"task_id"}: invalid()
+            if p.get("name")=="get_test_task" and TID.fullmatch(tid):
+                with self.lock: found=self.db.execute("SELECT 1 FROM jobs WHERE id=?",(tid,)).fetchone()
+                record={"task_id":tid,"kind":"connectivity_probe","state":"ready"} if found else {"status":"not_found"}
+            elif p.get("name")=="get_task_proposal" and PTID.fullmatch(tid):
+                result=self.read_proposal(tid); found=result is not None
+                record=result if found else {"status":"not_found_or_not_authorized"}
+            else: invalid()
             return {"content":[{"type":"text","text":blob(record).decode()}],"isError":not bool(found)}
         raise Err(-32601,"method_not_found")
 
@@ -293,7 +385,7 @@ class Handler(BaseHTTPRequestHandler):
     def gate(self):
         h="127.0.0.1:"+str(self.server.server_port)
         if self.headers.get_all("Host")!=[h] or (self.headers.get("Origin") and self.headers.get_all("Origin")!=["http://"+h]): self.reply(403); return False
-        local=self.path in ("/local/status","/local/approve","/local/probe")
+        local=self.path in ("/local/status","/local/approve","/local/probe","/local/propose","/local/task-status","/local/list")
         if self.path!="/mcp" and not local: self.reply(404); return False
         k="X-Dot-Producer" if local else "X-Dot-Bridge"
         vals=self.headers.get_all(k) or []
@@ -321,9 +413,14 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(obj["host"],str): invalid()
                     srv.allow(obj["host"]); out=srv.status()
                 elif self.path=="/local/probe" and set(obj)=={"task_id"}: out=srv.probe(obj["task_id"])
+                elif self.path=="/local/propose": out=srv.propose(obj)
+                elif self.path=="/local/task-status" and set(obj)=={"task_id"}: out=srv.proposal_status(obj["task_id"])
+                elif self.path=="/local/list" and set(obj)=={"limit"}: out=srv.list_proposals(obj["limit"])
                 else: invalid()
                 self.reply(200,out)
-            except (ValueError,Err): self.reply(400,{"error":"invalid_parameters"})
+            except Err as e:
+                self.reply({-32001:409,-32002:429,-32004:404}.get(e.code,400),{"error":e.reason})
+            except ValueError: self.reply(400,{"error":"invalid_parameters"})
             return
         def one(x):
             rid=x.get("id") if isinstance(x,dict) else None
@@ -364,13 +461,24 @@ def serve(path,port,callback_proxy_port=0):
 def local(path,route,data):
     n=port_of(path); db=path/"state.sqlite"
     if not db.is_file(): raise ValueError("start the probe service first")
-    setup=Service(db); key=setup.access("producer"); setup.db.close()
+    # Do not migrate/create state from a CLI request to an older or stopped service.
+    with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as setup:
+        row=setup.execute("SELECT v FROM cfg WHERE k='key.producer'").fetchone()
+    setup.close()
+    if not row: raise ValueError("start the service under your private Windows account")
+    key=dpapi(row[0],True).decode()
     c=http.client.HTTPConnection("127.0.0.1",n,timeout=12)
     try:
         c.request("POST","/local/"+route,body=blob(data),headers={"Content-Type":"application/json","X-Dot-Producer":key})
         r=c.getresponse()
-        if r.status!=200: raise ValueError("local command rejected")
-        return json.loads(r.read(8193))
+        raw=r.read(65537)
+        if len(raw)>65536: raise ValueError("local response too large")
+        if r.status!=200:
+            try: code=json.loads(raw).get("error")
+            except (ValueError,AttributeError): code=None
+            allowed={"idempotency_conflict","proposal_queue_full","proposal_not_found","invalid_parameters"}
+            raise ValueError(code if code in allowed else "local command rejected; verify service version and connectivity")
+        return json.loads(raw)
     finally: c.close()
 def main():
     cli=argparse.ArgumentParser(description=__doc__); cli.add_argument("--state",type=Path,default=Path(os.getenv("LOCALAPPDATA") or Path.home())/"DotTaskEvents-Probe")

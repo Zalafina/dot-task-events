@@ -7,3 +7,7 @@
 !/dot_events.py
 !/test_dot_events.py
 !/Start-Local.ps1
+!/dot_task.py
+!/DotTaskLauncher.cs
+!/Install-DotTask.ps1
+!/AGENTS.md

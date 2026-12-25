@@ -12,9 +12,9 @@ def p(key=K,**extra):
 def seal(v): return base64.b64encode(v)
 def unseal(v): return base64.b64decode(v)
 class Receiver:
-    def __init__(self): self.msg=[]; self.challenge="echo"; self.code=200; self.key=K
+    def __init__(self): self.url=URL; self.msg=[]; self.challenge="echo"; self.code=200; self.key=K
     def __call__(self,url,body,h):
-        assert url==URL; packet=json.loads(body)
+        assert url==self.url; packet=json.loads(body)
         raws=base64.b64decode(self.key[6:])
         want="v1,"+base64.b64encode(hmac.new(raws,h["webhook-id"].encode()+b"."+h["webhook-timestamp"].encode()+b"."+body,hashlib.sha256).digest()).decode()
         if want not in h["webhook-signature"].split(" "): raise AssertionError("signature mismatch")
@@ -35,8 +35,8 @@ class EventTests(unittest.TestCase):
     def test_catalog_and_read_tool_only(self):
         c=self.s.rpc("initialize",{})
         self.assertEqual(c["protocolVersion"],"2025-03-26"); self.assertEqual(set(c["capabilities"]),{"tools","events"})
-        self.assertEqual([e["name"] for e in self.s.rpc("events/list",{})["events"]],["job.ready"])
-        self.assertEqual([t["name"] for t in self.s.rpc("tools/list",{})["tools"]],["get_test_task"])
+        self.assertEqual([e["name"] for e in self.s.rpc("events/list",{})["events"]],["job.ready","task.proposed"])
+        self.assertEqual([t["name"] for t in self.s.rpc("tools/list",{})["tools"]],["get_test_task","get_task_proposal"])
         with self.assertRaises(d.Err): self.s.rpc("tools/call",{"name":"run_shell","arguments":{}})
     def test_fail_closed_and_do_not_echo_credentials(self):
         with self.assertRaises(d.Err) as ctx: self.s.sub(p())
@@ -228,5 +228,161 @@ class ProxyTests(unittest.TestCase):
         connect.reset_mock()
         with self.assertRaises(d.Err):d.trusted_proxy_post(url,b"{}",{},8888,lambda _:["8.8.8.8","198.18.0.2"],connect)
         connect.assert_not_called()
+
+
+class ProposalTests(unittest.TestCase):
+    URL="https://connectors.api.openai.com/webhook/mcp-events/"+"a"*32
+    HOST="connectors.api.openai.com"
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory(); self.db=pathlib.Path(self.tmp.name)/"test.sqlite"
+        self.rx=Receiver(); self.rx.url=self.URL; self.now=1710000000
+        self.s=d.Service(self.db,seal,unseal,self.rx,now=lambda:self.now)
+    def tearDown(self):self.s.db.close(); self.tmp.cleanup()
+    def params(self):
+        return {"name":d.PROPOSAL_EVENT,"arguments":{"queue_id":d.PROPOSAL_QUEUE},"delivery":{"mode":"webhook","url":self.URL,"secret":K},"cursor":None}
+    def submit(self,key="stable-key-001",description="测试：请审阅方案。",source="codex"):
+        return self.s.propose({"source":source,"description":description,"idempotency_key":key})
+    def rpc_read(self,tid):
+        return self.s.rpc("tools/call",{"name":"get_task_proposal","arguments":{"task_id":tid}})
+    def test_local_storage_without_subscription_does_not_send_or_expose(self):
+        one=self.submit()
+        self.assertEqual(one["event_delivery"],{"not_scheduled_no_subscription":1})
+        self.assertEqual(one["completion"],"not_tracked")
+        self.assertTrue(self.rpc_read(one["task_id"])["isError"])
+        self.assertFalse(self.s.step()); self.assertEqual(self.rx.msg,[])
+        self.s.allow(self.HOST); self.s.sub(self.params())
+        self.assertFalse(self.s.step()); self.assertTrue(self.rpc_read(one["task_id"])["isError"])
+        self.assertNotIn("测试",str(self.s.list_proposals(10)))
+    def test_dedup_restart_conflict_and_bounded_text(self):
+        a=self.submit(); self.s.db.close();self.s=d.Service(self.db,seal,unseal,self.rx,now=lambda:self.now)
+        b=self.submit();self.assertFalse(b["new"]);self.assertEqual(a["task_id"],b["task_id"]);self.assertEqual(a["event_id"],b["event_id"])
+        with self.assertRaises(d.Err) as e:self.submit(description="different body")
+        self.assertEqual(e.exception.reason,"idempotency_conflict")
+        self.assertNotEqual(a["task_id"],self.submit(source="orca")["task_id"])
+        for text in (" ","x"*4097,"a\x00b","\ud800"):
+            with self.assertRaises(d.Err):self.submit("bad-key",text)
+        with self.assertRaises(d.Err):self.submit(source="unrecognized")
+        self.assertEqual(len(self.s.list_proposals(10)["tasks"]),2)
+    def test_signed_metadata_only_and_read_audit_authorization(self):
+        self.s.allow(self.HOST); self.s.sub(self.params())
+        text="不执行命令，只记录提案。& \"quoted\" \\\\"
+        a=self.submit(description=text,source="anti")
+        self.assertTrue(self.rpc_read(a["task_id"])["isError"])
+        self.assertFalse(a["mcp_read_observed"])
+        self.assertTrue(self.s.step())
+        self.assertFalse(self.s.step())
+        pkt,heads,body=self.rx.msg[-1]
+        self.assertEqual(pkt["name"],d.PROPOSAL_EVENT);self.assertEqual(pkt["data"],{"queue_id":d.PROPOSAL_QUEUE,"task_id":a["task_id"],"kind":"task_proposal"})
+        self.assertNotIn(text.encode(),body);self.assertNotIn(b"anti",body)
+        read=self.rpc_read(a["task_id"]);self.assertFalse(read["isError"])
+        rec=json.loads(read["content"][0]["text"]);self.assertEqual(rec["untrusted_description"],text)
+        self.assertFalse(rec["source_label_verified"]); self.assertEqual(rec["completion"],"not_tracked")
+        self.assertIn("requires_owner_confirmation",rec["authorization"])
+        st=self.s.proposal_status(a["task_id"]);self.assertTrue(st["mcp_read_observed"]);self.assertEqual(st["event_delivery"],{"received":1})
+        self.assertEqual(st["completion"],"not_tracked")
+        self.s.unsub(self.params());self.assertTrue(self.rpc_read(a["task_id"])["isError"])
+        self.assertFalse(self.submit(key="new-key-2")["mcp_read_observed"]);self.assertFalse(self.s.step())
+    def test_proposal_sub_rejects_other_origins_and_legacy_queue(self):
+        self.s.allow(self.HOST)
+        for url in ("https://callback.example.com/webhook/mcp-events/"+"a"*32, "https://connectors.api.openai.com/other"):
+            q=self.params();q["delivery"]["url"]=url
+            with self.assertRaises(d.Err):self.s.sub(q)
+        q=self.params();q["arguments"]={"queue_id":d.QUEUE}
+        with self.assertRaises(d.Err):self.s.sub(q)
+        self.assertEqual(self.rx.msg,[])
+    def test_proposal_single_private_subscription(self):
+        self.s.allow(self.HOST); first=self.params(); self.s.sub(first)
+        second=self.params(); second["delivery"]["url"]=self.URL[:-1]+"b"
+        with self.assertRaises(d.Err) as e:self.s.sub(second)
+        self.assertEqual(e.exception.reason,"proposal_subscription_exists_stop_previous_first")
+        self.assertEqual(self.s.status()["active_subscriptions"],1); self.assertEqual(len(self.rx.msg),1)
+        self.assertEqual(self.s.sub(first)["id"],d.sid_of(first))
+    def test_proposal_and_probe_queues_are_distinct(self):
+        self.s.allow(self.HOST);self.s.sub(self.params())
+        self.s.probe("probe-00112233"); self.assertFalse(self.s.step())
+        a=self.submit()
+        self.assertTrue(self.s.step()); self.assertEqual(self.rx.msg[-1][0]["name"],d.PROPOSAL_EVENT)
+
+@unittest.skipUnless(os.name=="nt","Windows installation test")
+class WindowsDotTaskCLI(unittest.TestCase):
+    def test_install_reinstall_ps_cmd_utf8_stdin_status_and_uninstall(self):
+        import shutil,sqlite3
+        src=pathlib.Path(d.__file__).resolve().parent; ps=shutil.which("powershell.exe")
+        self.assertIsNotNone(ps)
+        with tempfile.TemporaryDirectory(prefix="dot-cli-test-") as td:
+            root=pathlib.Path(td); state=root/"isolated state"; dest=root/"CLI 空格"
+            env=dict(os.environ,LOCALAPPDATA=str(root),DOT_TASK_STATE=str(state))
+            exe=[sys.executable,"-B",str(src/"dot_events.py"),"--state",str(state)]
+            run=subprocess.Popen([*exe,"serve","--port","0"],stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env,creationflags=subprocess.CREATE_NO_WINDOW)
+            try:
+                deadline=time.monotonic()+8
+                while not (state/"port.txt").is_file() and run.poll() is None and time.monotonic()<deadline:time.sleep(.05)
+                self.assertIsNone(run.poll());self.assertTrue((state/"port.txt").is_file())
+                args=[ps,"-NoLogo","-NoProfile","-NonInteractive","-File",str(src/"Install-DotTask.ps1"),"-Destination",str(dest),"-NoPath"]
+                for _ in range(2):
+                    result=subprocess.run(args,cwd=root,env=env,capture_output=True,timeout=25,creationflags=subprocess.CREATE_NO_WINDOW)
+                    self.assertEqual(result.returncode,0,(result.stdout+result.stderr).decode("utf8",errors="replace"))
+                env["PATH"]=str(dest)+os.pathsep+env["PATH"]
+                def native(argv,input=None):
+                    r=subprocess.run([str(dest/"dot-task.exe"),*argv],cwd=root,env=env,input=input,capture_output=True,timeout=10,creationflags=subprocess.CREATE_NO_WINDOW)
+                    self.assertEqual(r.returncode,0,r.stderr.decode("utf8",errors="replace"));return json.loads(r.stdout)
+                script="dot-task send --source codex --idempotency-key ps-test-001 '中文 任务 & 审阅'; exit $LASTEXITCODE"
+                w=subprocess.run([ps,"-NoLogo","-NoProfile","-NonInteractive","-EncodedCommand",base64.b64encode(script.encode("utf-16-le")).decode()],cwd=root,env=env,capture_output=True,timeout=10,creationflags=subprocess.CREATE_NO_WINDOW)
+                self.assertEqual(w.returncode,0,w.stderr.decode("utf8",errors="replace")); a=json.loads(w.stdout)
+                cmd=os.environ.get("ComSpec","cmd.exe")
+                command='dot-task send --source orca --idempotency-key cmd-key-001 "中文 空格 & 测试"'
+                w=subprocess.run('\"'+cmd+'\" /D /S /C \"'+command+'\"',executable=cmd,cwd=root,env=env,capture_output=True,timeout=10,creationflags=subprocess.CREATE_NO_WINDOW)
+                self.assertEqual(w.returncode,0,w.stderr.decode("utf8",errors="replace")); b=json.loads(w.stdout)
+                text='保留 "内嵌引号" 和路径 C:\\\\folder\\\\ & literal'
+                c=native(["send","--source","anti","--idempotency-key","native-key-001",text])
+                original="中文 多行\n保留 $文字 & % 标点"
+                z=native(["send","--stdin","--idempotency-key","stdin-key-001"],original.encode("utf8"))
+                dup=native(["send","--source","anti","--idempotency-key","native-key-001",text])
+                self.assertFalse(dup["new"]);self.assertEqual(dup["task_id"],c["task_id"])
+                with sqlite3.connect(state/"state.sqlite") as db:
+                    for record,expected in [(a,"中文 任务 & 审阅"),(b,"中文 空格 & 测试"),(c,text),(z,original)]:
+                        protected=db.execute("SELECT data FROM proposals WHERE id=?",(record["task_id"],)).fetchone()[0]
+                        self.assertNotIn(expected.encode("utf8"),protected)
+                        self.assertEqual(json.loads(d.dpapi(protected,True))["untrusted_description"],expected)
+                db.close()
+                self.assertEqual(native(["status",c["task_id"]])["completion"],"not_tracked")
+                self.assertEqual(len(native(["list"])["tasks"]),4)
+                self.assertEqual(native(["status"])["webhook_status"],{})
+                # Explicit isolated uninstall; real user registry was never modified.
+                ret=subprocess.run(args+["-Uninstall"],cwd=root,env=env,capture_output=True,timeout=10,creationflags=subprocess.CREATE_NO_WINDOW)
+                self.assertEqual(ret.returncode,0,ret.stderr.decode("utf8",errors="replace"));self.assertFalse(dest.exists());self.assertTrue((state/"state.sqlite").exists())
+            finally:
+                run.terminate();run.communicate(timeout=5)
+
+
+    def test_user_path_transform_preserves_unrelated_strings(self):
+        import shutil
+        p=pathlib.Path(d.__file__).resolve().parent/"Install-DotTask.ps1"
+        ps=shutil.which("powershell.exe")
+        self.assertTrue(ps)
+        # Extract only the two pure helper functions. Never execute registry code.
+        script=r'''
+        $ErrorActionPreference='Stop'
+        $tokens=$null;$errors=$null
+        $ast=[Management.Automation.Language.Parser]::ParseFile($env:DOT_TEST_INSTALLER,[ref]$tokens,[ref]$errors)
+        if($errors.Count){throw "installer parser error"}
+        foreach($name in @('Same-Path','Compute-UserPath')){
+          $f=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
+          if(-not $f){throw "missing function"}
+          . ([scriptblock]::Create($f.Extent.Text))
+        }
+        $t='C:\Private CLI'
+        $a=Compute-UserPath '%USERPROFILE%\other;C:\tools' $t $false
+        if(-not $a.Changed -or $a.Value -cne '%USERPROFILE%\other;C:\tools;C:\Private CLI'){throw 'append failed'}
+        $b=Compute-UserPath $a.Value 'c:\private cli\' $false
+        if($b.Changed -or $b.Value -cne $a.Value){throw 'idempotence failed'}
+        $c=Compute-UserPath $a.Value $t $true
+        if(-not $c.Changed -or $c.Value -cne '%USERPROFILE%\other;C:\tools'){throw 'remove failed'}
+        $d=Compute-UserPath 'C:\unrelated' $t $true
+        if($d.Changed -or $d.Value -cne 'C:\unrelated'){throw 'unrelated path touched'}
+        '''
+        env=dict(os.environ,DOT_TEST_INSTALLER=str(p))
+        proc=subprocess.run([ps,"-NoLogo","-NoProfile","-NonInteractive","-EncodedCommand",base64.b64encode(script.encode("utf-16-le")).decode()],env=env,capture_output=True,timeout=12,creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(proc.returncode,0,proc.stderr.decode("utf8",errors="replace"))
 
 if __name__=="__main__": unittest.main(verbosity=2)
