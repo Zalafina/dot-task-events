@@ -1,0 +1,9 @@
+# This example is source-only. Never add state, tunnel configuration, keys, logs,
+# archives, health URLs, or any local operating helper specific to a machine.
+/*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/dot_events.py
+!/test_dot_events.py
+!/Start-Local.ps1

@@ -1,0 +1,413 @@
+"""Single-owner synthetic MCP Events smoke service for Windows. Python standard library."""
+import argparse, base64, ctypes, datetime, getpass, hashlib, hmac, http.client, ipaddress
+import json, os, re, secrets, socket, sqlite3, ssl, subprocess, sys, threading, time, uuid
+from ctypes import wintypes
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+VERSION = "2025-03-26"
+EVENT = "job.ready"
+QUEUE = "owner-test"
+PRINCIPAL = "private-owner-tunnel"
+TID = re.compile(r"probe-[a-z0-9]{8,32}\Z", re.ASCII)
+SCOPE = {"type":"object","properties":{"queue_id":{"type":"string","enum":[QUEUE]}},"required":["queue_id"],"additionalProperties":False}
+PAYLOAD = {"type":"object","properties":{"queue_id":{"type":"string","enum":[QUEUE]},"task_id":{"type":"string","pattern":r"^probe-[a-z0-9]{8,32}$"},"kind":{"type":"string","enum":["connectivity_probe"]}},"required":["queue_id","task_id","kind"],"additionalProperties":False}
+CAT = {"name":EVENT,"description":"A synthetic connectivity-test record is ready in the owner's private test queue.","delivery":["webhook"],"inputSchema":SCOPE,"payloadSchema":PAYLOAD}
+TOOL = {"name":"get_test_task","description":"Read a synthetic connectivity test record by its id. Never executes tasks.","inputSchema":{"type":"object","properties":{"task_id":PAYLOAD["properties"]["task_id"]},"required":["task_id"],"additionalProperties":False},"annotations":{"readOnlyHint":True,"openWorldHint":False}}
+def blob(x): return json.dumps(x,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False).encode()
+def stamp(sec): return datetime.datetime.fromtimestamp(sec,datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00","Z")
+def token(): return secrets.token_urlsafe(32)
+class Err(Exception):
+    def __init__(self,code,reason): self.code=code; self.reason=reason
+def invalid(): raise Err(-32602,"invalid_parameters")
+def callback_fail(reason): raise Err(-32015,reason)
+def host_value(host):
+    if not isinstance(host,str) or len(host)>253 or not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?",host, re.ASCII): raise ValueError("invalid host")
+    if host.endswith((".local",".localhost",".internal",".test",".invalid",".onion",".localdomain")): raise ValueError("not a public host")
+    return host
+def address(url):
+    try:
+        if not isinstance(url,str) or not url.isascii() or not 1<=len(url)<=4096 or any(ord(c)<=32 or ord(c)==127 or c in "\\#" for c in url): raise ValueError()
+        u=urlsplit(url)
+        if u.scheme!="https" or u.username is not None or u.password is not None or u.port not in (None,443) or not u.hostname: raise ValueError()
+        host=host_value(u.hostname)
+        if u.netloc.lower() not in (host,host+":443"): raise ValueError()
+        return host,(u.path or "/")+("?"+u.query if u.query else "")
+    except (TypeError,ValueError): callback_fail("invalid_url")
+def public_ips(host,resolver=socket.getaddrinfo):
+    try: answers=resolver(host,443,socket.AF_UNSPEC,socket.SOCK_STREAM)
+    except OSError: callback_fail("dns_error")
+    ips=[]
+    for ans in answers:
+        ip=ipaddress.ip_address(ans[4][0])
+        if not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_unspecified or getattr(ip,"ipv4_mapped",None) or getattr(ip,"sixtofour",None) or getattr(ip,"teredo",None) or (ip.version==6 and (ip in ipaddress.ip_network("64:ff9b::/96") or ip in ipaddress.ip_network("64:ff9b:1::/48"))): callback_fail("non_public_address")
+        if ip not in ips: ips.append(ip)
+    if not ips: callback_fail("dns_error")
+    return ips
+def direct_post(url,body,heads):
+    h,path=address(url); ip=public_ips(h)[0]  # validate *all* answers; pin a numeric address
+    conn=http.client.HTTPSConnection(h,443,timeout=7,context=ssl.create_default_context())
+    family=socket.AF_INET if ip.version==4 else socket.AF_INET6
+    try:
+        with socket.socket(family,socket.SOCK_STREAM) as raw:
+            raw.settimeout(7); raw.connect((str(ip),443))
+            conn.sock=ssl.create_default_context().wrap_socket(raw,server_hostname=h)
+            conn.request("POST",path,body=body,headers=heads)
+            resp=conn.getresponse(); data=resp.read(8193)
+            if len(data)>8192: callback_fail("oversized_response")
+            if 300<=resp.status<400: callback_fail("redirect_blocked")
+            return resp.status,data
+    finally: conn.close()
+
+OPENAI_WEBHOOK_HOST="connectors.api.openai.com"
+DNS_HOST="cloudflare-dns.com"
+DNS_IP="1.1.1.1"
+def approved_public_address(value):
+    try: ip=ipaddress.ip_address(value)
+    except ValueError: callback_fail("invalid_dns_address")
+    if not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_unspecified or getattr(ip,"ipv4_mapped",None) or getattr(ip,"sixtofour",None) or getattr(ip,"teredo",None) or (ip.version==6 and (ip in ipaddress.ip_network("64:ff9b::/96") or ip in ipaddress.ip_network("64:ff9b:1::/48"))): callback_fail("non_public_address")
+    return ip
+def proxy_socket(ip,hostname,port):
+    # Exactly one explicitly chosen local proxy; CONNECT to a vetted numeric address.
+    if not 1<=port<=65535: callback_fail("invalid_proxy_port")
+    ip=approved_public_address(ip)
+    c=http.client.HTTPConnection("127.0.0.1",port,timeout=6)
+    # Python formats IPv6 CONNECT authorities itself.
+    c.set_tunnel(str(ip),443)
+    try:
+        c.connect()
+        c.sock=ssl.create_default_context().wrap_socket(c.sock,server_hostname=hostname)
+        return c
+    except BaseException:
+        c.close(); raise
+def openai_public_dns(port,connector=proxy_socket):
+    ips=[]
+    for typ,wanted in (("A",1),("AAAA",28)):
+        conn=connector(DNS_IP,DNS_HOST,port)
+        try:
+            conn.request("GET","/dns-query?name="+OPENAI_WEBHOOK_HOST+"&type="+typ,headers={"Host":DNS_HOST,"Accept":"application/dns-json"})
+            r=conn.getresponse()
+            if r.status!=200: callback_fail("dns_error")
+            payload=r.read(16385)
+            if len(payload)>16384: callback_fail("dns_error")
+            try:
+                doc=json.loads(payload); questions=doc["Question"]
+                q=questions[0]
+                if doc.get("Status")!=0 or len(questions)!=1 or q["name"].rstrip(".").lower()!=OPENAI_WEBHOOK_HOST or q["type"]!=wanted: callback_fail("dns_error")
+                for a in doc.get("Answer",[]):
+                    if a.get("type") in (1,28):
+                        ip=approved_public_address(a["data"])
+                        if ip not in ips: ips.append(ip)
+            except (TypeError,KeyError,ValueError,AttributeError,IndexError): callback_fail("dns_error")
+        finally: conn.close()
+    if not ips: callback_fail("dns_error")
+    return ips
+def trusted_proxy_post(url,body,heads,port,resolver=openai_public_dns,connector=proxy_socket):
+    h,path=address(url)
+    # This route is specifically for known ChatGPT MCP Events webhooks, not a general proxy.
+    if h!=OPENAI_WEBHOOK_HOST or not re.fullmatch(r"/webhook/mcp-events/[A-Za-z0-9_-]{16,128}",path, re.ASCII): callback_fail("proxy_callback_not_allowed")
+    ips=[approved_public_address(i) for i in resolver(port)]
+    conn=None
+    for ip in ips:
+        try:
+            conn=connector(str(ip),h,port); break
+        except (OSError,http.client.HTTPException): pass
+    if not conn: callback_fail("proxy_tls_unreachable")
+    try:
+        conn.request("POST",path,body=body,headers={**heads,"Host":h})
+        r=conn.getresponse(); data=r.read(8193)
+        if len(data)>8192: callback_fail("oversized_response")
+        if 300<=r.status<400: callback_fail("redirect_blocked")
+        return r.status,data
+    finally: conn.close()
+
+def signing_key(secret):
+    try:
+        if not isinstance(secret,str) or not secret.startswith("whsec_") or len(secret)>100: raise ValueError()
+        raw=base64.b64decode(secret[6:],validate=True)
+        if not 24<=len(raw)<=64 or base64.b64encode(raw).decode()!=secret[6:]: raise ValueError()
+        return raw
+    except (ValueError,TypeError): invalid()
+def signed(keys,msgid,sid,data,sec):
+    b=blob(data); ts=str(int(sec)); msg=(msgid+"."+ts+".").encode()+b
+    sig=" ".join("v1,"+base64.b64encode(hmac.digest(signing_key(k),msg,"sha256")).decode() for k in keys)
+    return b,{"Content-Type":"application/json","webhook-id":msgid,"webhook-timestamp":ts,"webhook-signature":sig,"X-MCP-Subscription-Id":sid}
+def dpapi(raw,unlock=False):
+    if os.name!="nt": raise RuntimeError("Windows DPAPI required")
+    class B(ctypes.Structure): _fields_=[("cbData",wintypes.DWORD),("pbData",ctypes.POINTER(ctypes.c_ubyte))]
+    buf=ctypes.create_string_buffer(raw,len(raw)); source=B(len(raw),ctypes.cast(buf,ctypes.POINTER(ctypes.c_ubyte))); result=B()
+    dll=ctypes.WinDLL("crypt32",use_last_error=True)
+    fun=dll.CryptUnprotectData if unlock else dll.CryptProtectData
+    fun.argtypes=[ctypes.POINTER(B),ctypes.c_void_p,ctypes.c_void_p,ctypes.c_void_p,ctypes.c_void_p,wintypes.DWORD,ctypes.POINTER(B)]; fun.restype=wintypes.BOOL
+    if not fun(ctypes.byref(source),None,None,None,None,1,ctypes.byref(result)): raise OSError("current-user DPAPI failed")
+    try: return ctypes.string_at(result.pbData,result.cbData)
+    finally:
+        free=ctypes.WinDLL("kernel32").LocalFree; free.argtypes=[ctypes.c_void_p]; free.restype=ctypes.c_void_p; free(result.pbData)
+def validate_p(p,has_key):
+    if not isinstance(p,dict) or p.get("name")!=EVENT or p.get("arguments")!={"queue_id":QUEUE}: invalid()
+    d=p.get("delivery")
+    if not isinstance(d,dict) or d.get("mode")!="webhook" or not isinstance(d.get("url"),str): invalid()
+    h,_=address(d["url"])
+    if has_key: signing_key(d.get("secret"))
+    return d,h
+def sid_of(p):
+    return "sub_"+hashlib.sha256(blob([PRINCIPAL,EVENT,p["arguments"],p["delivery"]["url"]])).hexdigest()[:40]
+class Service:
+    def __init__(self,db,seal=lambda v:dpapi(v),unseal=lambda v:dpapi(v,True),sender=direct_post,now=time.time,nonce=token):
+        self.db=sqlite3.connect(db,isolation_level=None,check_same_thread=False,timeout=5)
+        self.db.row_factory=sqlite3.Row
+        self.db.executescript("""
+          PRAGMA journal_mode=WAL;
+          CREATE TABLE IF NOT EXISTS cfg(k TEXT PRIMARY KEY,v BLOB NOT NULL);
+          CREATE TABLE IF NOT EXISTS subs(id TEXT PRIMARY KEY, owner TEXT,queue TEXT,host TEXT,creds BLOB,until REAL,verified REAL);
+          CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, eid TEXT UNIQUE, at REAL);
+          CREATE TABLE IF NOT EXISTS outbox(eid TEXT,sid TEXT,state TEXT,tries INTEGER,due REAL,PRIMARY KEY(eid,sid));
+        """)
+        self.callback_proxy_port=0; self.lock=threading.RLock(); self.seal=seal; self.unseal=unseal; self.sender=sender; self.now=now; self.nonce=nonce
+    def get(self,k,default=""):
+        row=self.db.execute("SELECT v FROM cfg WHERE k=?",(k,)).fetchone()
+        return row[0] if row else default
+    def set(self,k,v): self.db.execute("INSERT OR REPLACE INTO cfg VALUES(?,?)",(k,v))
+    def access(self,purpose):
+        with self.lock:
+            protected=self.get("key."+purpose)
+            if not protected:
+                self.db.execute("INSERT OR IGNORE INTO cfg VALUES(?,?)",("key."+purpose,self.seal(token().encode())))
+                protected=self.get("key."+purpose)
+            return self.unseal(protected).decode()
+    def allow(self,host):
+        if host: host_value(host)
+        with self.lock:
+            prev=self.get("approved")
+            if prev!=host:
+                self.db.execute("DELETE FROM subs")
+                self.db.execute("UPDATE outbox SET state='cancelled' WHERE state IN ('pending','attempting')")
+            self.set("approved",host)
+    def sub(self,p):
+        d,host=validate_p(p,True); s=sid_of(p); now=self.now()
+        if p.get("cursor") is not None: invalid()
+        ttl=p.get("ttlMs"); duration=86400
+        if ttl is not None:
+            if type(ttl) is not int or ttl<=0 or ttl>2**53: invalid()
+            duration=min(duration,ttl/1000)
+        with self.lock:
+            if self.get("approved")!=host:
+                self.set("requested_host",host); callback_fail("destination_not_approved")
+            old=self.db.execute("SELECT * FROM subs WHERE id=? AND owner=?",(s,PRINCIPAL)).fetchone()
+            bag=json.loads(self.unseal(old["creds"])) if old else {}
+            unexpired=bool(old and old["until"]>now)
+            if not (unexpired and old["verified"]+300>now and bag.get("key")==d["secret"]):
+                c=self.nonce(); b,h=signed([d["secret"]],"verify_"+self.nonce(),s,{"type":"verification","challenge":c},now)
+                start=time.monotonic()
+                try:
+                    status,out=self.sender(d["url"],b,h)
+                    val=json.loads(out).get("challenge","") if 200<=status<300 else ""
+                    if not isinstance(val,str) or not hmac.compare_digest(val.encode(),c.encode()) or time.monotonic()-start>12: callback_fail("challenge_failed")
+                except (TimeoutError,socket.timeout): callback_fail("timeout")
+                except (OSError,ValueError,AttributeError,TypeError): callback_fail("challenge_failed")
+                verified=self.now()
+            else: verified=old["verified"]
+            if unexpired and bag.get("key")!=d["secret"]: previous=[bag["key"],now+90]
+            else: previous=bag.get("previous") if unexpired else None
+            creds=self.seal(blob({"url":d["url"],"key":d["secret"],"previous":previous}))
+            exp=self.now()+duration
+            self.db.execute("INSERT OR REPLACE INTO subs VALUES(?,?,?,?,?,?,?)",(s,PRINCIPAL,QUEUE,host,creds,exp,verified))
+            return {"id":s,"refreshBefore":stamp(exp),"cursor":None,"truncated":False}
+    def unsub(self,p):
+        validate_p(p,False); s=sid_of(p)
+        with self.lock:
+            self.db.execute("DELETE FROM subs WHERE id=? AND owner=?",(s,PRINCIPAL))
+            self.db.execute("UPDATE outbox SET state='cancelled' WHERE sid=? AND state IN ('pending','attempting')",(s,))
+        return {}
+    def probe(self,tid):
+        if not isinstance(tid,str) or not TID.fullmatch(tid): invalid()
+        with self.lock:
+            old=self.db.execute("SELECT eid FROM jobs WHERE id=?",(tid,)).fetchone()
+            if old: return {"event_id":old[0],"new":False}
+            eid="evt_"+uuid.uuid4().hex; now=self.now()
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                self.db.execute("INSERT INTO jobs VALUES(?,?,?)",(tid,eid,now))
+                self.db.execute("INSERT INTO outbox SELECT ?,id,'pending',0,? FROM subs WHERE queue=? AND owner=? AND until>? AND host=?",(eid,now,QUEUE,PRINCIPAL,now,self.get("approved")))
+                self.db.execute("COMMIT")
+            except BaseException: self.db.execute("ROLLBACK"); raise
+            return {"event_id":eid,"new":True}
+    def step(self):
+        with self.lock:
+            now=self.now(); row=self.db.execute("SELECT * FROM outbox WHERE state='pending' AND due<=? ORDER BY due LIMIT 1",(now,)).fetchone()
+            if not row: return False
+            e,s,n=row["eid"],row["sid"],row["tries"]+1
+            sub=self.db.execute("SELECT * FROM subs WHERE id=? AND owner=? AND host=? AND until>?",(s,PRINCIPAL,self.get("approved"),now)).fetchone()
+            def done(state,due=0): self.db.execute("UPDATE outbox SET state=?,tries=?,due=? WHERE eid=? AND sid=?",(state,n,due,e,s))
+            if not sub: done("cancelled"); return True
+            bag=json.loads(self.unseal(sub["creds"])); job=self.db.execute("SELECT * FROM jobs WHERE eid=?",(e,)).fetchone()
+            data={"eventId":e,"name":EVENT,"timestamp":stamp(job["at"]),"cursor":None,"data":{"queue_id":QUEUE,"task_id":job["id"],"kind":"connectivity_probe"}}
+            old=bag.get("previous"); keys=[bag["key"]]+([old[0]] if old and old[1]>now else [])
+            b,h=signed(keys,e,s,data,now)
+            # Reserve first. If the process dies between send and receipt, no blind resend on restart.
+            done("attempting")
+            try: status,_=self.sender(bag["url"],b,h)
+            except Err: done("blocked"); return True
+            except (OSError,http.client.HTTPException): status=0
+            if 200<=status<300: done("received")
+            elif status in (0,408,429) or 500<=status<600:
+                if n<3: done("pending",self.now()+2**n)
+                else: done("exhausted")
+            else:
+                done("rejected")
+                if status==410: self.db.execute("DELETE FROM subs WHERE id=?",(s,))
+            return True
+    def status(self):
+        with self.lock:
+            return {"callback_transport":"trusted_openai_proxy" if self.callback_proxy_port else "direct","callback_proxy_port":self.callback_proxy_port or None,"callback_host":self.get("approved") or None,"requested_host":self.get("requested_host") or None,"active_subscriptions":self.db.execute("SELECT count(*) FROM subs WHERE until>? AND host=?",(self.now(),self.get("approved"))).fetchone()[0],"webhook_status":dict(self.db.execute("SELECT state,count(*) FROM outbox GROUP BY state"))}
+    def rpc(self,m,p):
+        if not isinstance(p,dict): invalid()
+        if m=="initialize": return {"protocolVersion":VERSION,"capabilities":{"tools":{},"events":{}},"serverInfo":{"name":"Dot Task Events (private probe)","version":"0.1.0"}}
+        if m=="ping": return {}
+        if m in ("events/list","tools/list"):
+            if p.get("cursor") is not None: invalid()
+            return {"events":[CAT]} if m=="events/list" else {"tools":[TOOL]}
+        if m=="events/subscribe": return self.sub(p)
+        if m=="events/unsubscribe": return self.unsub(p)
+        if m=="tools/call":
+            a=p.get("arguments"); tid=a.get("task_id") if isinstance(a,dict) else None
+            if p.get("name")!="get_test_task" or not isinstance(tid,str) or not TID.fullmatch(tid) or set(a)!={"task_id"}: invalid()
+            with self.lock: found=self.db.execute("SELECT 1 FROM jobs WHERE id=?",(tid,)).fetchone()
+            record={"task_id":tid,"kind":"connectivity_probe","state":"ready"} if found else {"status":"not_found"}
+            return {"content":[{"type":"text","text":blob(record).decode()}],"isError":not bool(found)}
+        raise Err(-32601,"method_not_found")
+
+class LocalServer(ThreadingHTTPServer):
+    daemon_threads=True
+    allow_reuse_address=False
+    def get_request(self):
+        sock,addr=super().get_request(); sock.settimeout(8); return sock,addr
+class Handler(BaseHTTPRequestHandler):
+    server_version="DotProbe"
+    def log_message(self,*args): pass
+    def reply(self,status,value=None):
+        body=b"" if value is None else blob(value)
+        self.send_response(status); self.send_header("Content-Type","application/json"); self.send_header("Cache-Control","no-store"); self.send_header("Content-Length",str(len(body))); self.end_headers()
+        if body: self.wfile.write(body)
+    def gate(self):
+        h="127.0.0.1:"+str(self.server.server_port)
+        if self.headers.get_all("Host")!=[h] or (self.headers.get("Origin") and self.headers.get_all("Origin")!=["http://"+h]): self.reply(403); return False
+        local=self.path in ("/local/status","/local/approve","/local/probe")
+        if self.path!="/mcp" and not local: self.reply(404); return False
+        k="X-Dot-Producer" if local else "X-Dot-Bridge"
+        vals=self.headers.get_all(k) or []
+        if len(vals)!=1 or not vals[0].isascii() or not hmac.compare_digest(vals[0],self.server.producer if local else self.server.bridge):
+            self.reply(401); return False
+        return True
+    def do_GET(self):
+        if self.gate(): self.reply(405)
+    def do_POST(self):
+        if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length") or [])!=1: self.reply(400); return
+        try: n=int(self.headers["Content-Length"])
+        except ValueError: self.reply(400); return
+        if not 0<n<=32768: self.reply(413); return
+        raw=self.rfile.read(n)
+        if not self.gate(): return
+        if self.headers.get_content_type()!="application/json": self.reply(415); return
+        try: obj=json.loads(raw)
+        except (ValueError,RecursionError): self.reply(400); return
+        srv=self.server.engine
+        if self.path!="/mcp":
+            try:
+                if not isinstance(obj,dict): invalid()
+                if self.path=="/local/status" and not obj: out=srv.status()
+                elif self.path=="/local/approve" and set(obj)=={"host"}:
+                    if not isinstance(obj["host"],str): invalid()
+                    srv.allow(obj["host"]); out=srv.status()
+                elif self.path=="/local/probe" and set(obj)=={"task_id"}: out=srv.probe(obj["task_id"])
+                else: invalid()
+                self.reply(200,out)
+            except (ValueError,Err): self.reply(400,{"error":"invalid_parameters"})
+            return
+        def one(x):
+            rid=x.get("id") if isinstance(x,dict) else None
+            try:
+                if not isinstance(x,dict) or x.get("jsonrpc")!="2.0" or not isinstance(x.get("method"),str) or ("id" in x and type(rid) not in (int,str)): raise Err(-32600,"invalid_request")
+                if "id" not in x:
+                    if x["method"].startswith("notifications/"): return None
+                    raise Err(-32600,"invalid_request")
+                result=srv.rpc(x["method"],x.get("params",{})); return {"jsonrpc":"2.0","id":rid,"result":result}
+            except Err as e: return {"jsonrpc":"2.0","id":rid,"error":{"code":e.code,"message":"CallbackEndpointError" if e.code==-32015 else e.reason,"data":{"reason":e.reason}}}
+            except Exception: return {"jsonrpc":"2.0","id":rid,"error":{"code":-32603,"message":"internal_error"}}
+        if isinstance(obj,list) and 0<len(obj)<=8: result=[z for x in obj if (z:=one(x)) is not None] or None
+        else: result=one(obj)
+        self.reply(202 if result is None else 200,result)
+def port_of(path):
+    n=int((path/"port.txt").read_text("ascii").strip())
+    if not 1<=n<=65535: raise ValueError("invalid service port")
+    return n
+def serve(path,port,callback_proxy_port=0):
+    path.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if port is None: port=port_of(path) if (path/"port.txt").exists() else 0
+    http=LocalServer(("127.0.0.1",port),Handler)
+    if callback_proxy_port and not 1<=callback_proxy_port<=65535: raise ValueError("invalid callback proxy port")
+    srv=Service(path/"state.sqlite",sender=(lambda url,b,h: trusted_proxy_post(url,b,h,callback_proxy_port)) if callback_proxy_port else direct_post); srv.callback_proxy_port=callback_proxy_port; http.engine=srv; http.bridge=srv.access("bridge"); http.producer=srv.access("producer")
+    (path/"port.txt").write_text(str(http.server_port),encoding="ascii")
+    stop=threading.Event()
+    def worker():
+        while not stop.is_set():
+            try:
+                if not srv.step(): stop.wait(.4)
+            except Exception: stop.wait(1)
+    t=threading.Thread(target=worker,daemon=True); t.start()
+    print("MCP ready: http://127.0.0.1:"+str(http.server_port)+"/mcp",flush=True)
+    try: http.serve_forever()
+    except KeyboardInterrupt: pass
+    finally:
+        stop.set(); http.server_close(); t.join(timeout=12)
+def local(path,route,data):
+    n=port_of(path); db=path/"state.sqlite"
+    if not db.is_file(): raise ValueError("start the probe service first")
+    setup=Service(db); key=setup.access("producer"); setup.db.close()
+    c=http.client.HTTPConnection("127.0.0.1",n,timeout=12)
+    try:
+        c.request("POST","/local/"+route,body=blob(data),headers={"Content-Type":"application/json","X-Dot-Producer":key})
+        r=c.getresponse()
+        if r.status!=200: raise ValueError("local command rejected")
+        return json.loads(r.read(8193))
+    finally: c.close()
+def main():
+    cli=argparse.ArgumentParser(description=__doc__); cli.add_argument("--state",type=Path,default=Path(os.getenv("LOCALAPPDATA") or Path.home())/"DotTaskEvents-Probe")
+    sub=cli.add_subparsers(dest="cmd",required=True)
+    run=sub.add_parser("serve"); run.add_argument("--port",type=int); run.add_argument("--callback-proxy-port",type=int,default=0)
+    sub.add_parser("status")
+    allow=sub.add_parser("allow-host"); allow.add_argument("host")
+    sub.add_parser("disable")
+    probe=sub.add_parser("emit"); probe.add_argument("task_id",nargs="?")
+    # Explicit, operator-only foreground launch. Never stop, replace or register any process.
+    tc=sub.add_parser("tunnel"); tc.add_argument("--client",type=Path,required=True); tc.add_argument("--id",required=True); tc.add_argument("--control-proxy")
+    a=cli.parse_args()
+    if a.cmd=="serve": serve(a.state,a.port,a.callback_proxy_port); return
+    if a.cmd=="tunnel":
+        if not a.client.is_absolute() or a.client.name.lower()!="tunnel-client.exe" or not a.client.is_file() or not re.fullmatch(r"tunnel_[a-zA-Z0-9_-]+",a.id): raise ValueError("invalid client path or tunnel ID")
+        if not sys.stdin.isatty(): raise ValueError("a local interactive terminal is required")
+        local(a.state,"status",{}); n=port_of(a.state)
+        s=Service(a.state/"state.sqlite"); key=s.access("bridge"); s.db.close()
+        env=os.environ.copy(); env["DOT_EVENT_BRIDGE_KEY"]=key
+        if not env.get("CONTROL_PLANE_API_KEY"):
+            runtime=getpass.getpass("Existing tunnel runtime key (input hidden; not saved): ")
+            if not runtime: raise ValueError("empty runtime key")
+            env["CONTROL_PLANE_API_KEY"]=runtime
+        if a.control_proxy:
+            proxy=urlsplit(a.control_proxy)
+            if proxy.scheme!="http" or proxy.hostname!="127.0.0.1" or not proxy.port or proxy.path or proxy.query or proxy.fragment or proxy.username or proxy.password: raise ValueError("expected a local HTTP control-plane proxy")
+            env["CONTROL_PLANE_HTTP_PROXY"]=a.control_proxy
+        args=[str(a.client),"run","--control-plane.tunnel-id="+a.id,"--control-plane.api-key=env:CONTROL_PLANE_API_KEY","--mcp.server-url=http://127.0.0.1:"+str(n)+"/mcp","--mcp.extra-headers=X-Dot-Bridge: env:DOT_EVENT_BRIDGE_KEY","--mcp.oauth-discovery=disabled"]
+        print("Only proceed after stopping the original client for this tunnel. Type SWITCH to start the replacement:")
+        if input().strip()!="SWITCH": return
+        raise SystemExit(subprocess.run(args,env=env,check=False).returncode)
+    if a.cmd=="status": answer=local(a.state,"status",{})
+    elif a.cmd in ("allow-host","disable"): answer=local(a.state,"approve",{"host":a.host if a.cmd=="allow-host" else ""})
+    else:
+        tid=a.task_id or "probe-"+uuid.uuid4().hex[:16]; answer={"task_id":tid,**local(a.state,"probe",{"task_id":tid})}
+    print(json.dumps(answer,ensure_ascii=False,indent=2))
+if __name__=="__main__":
+    try: main()
+    except (OSError,ValueError,RuntimeError,sqlite3.Error) as e:
+        print("Could not complete local action ("+type(e).__name__+"). Check Python, service status, port, current Windows user and input.",file=sys.stderr); sys.exit(1)

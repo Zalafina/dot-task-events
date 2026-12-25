@@ -1,0 +1,124 @@
+# Dot Task Events · Windows
+
+A minimal, private MCP Events connectivity probe for ChatGPT and eligible Dots. This is an independent example, not an official OpenAI product and not a general-purpose remote command runner.
+
+这个示例演示怎样让本地程序通过 MCP Events 通知 ChatGPT / Dot。默认只有一个无害的测试事件 job.ready，从来信中不接收提示词或可执行命令。
+
+## 真实验收（2026-12-25）
+
+在一台 Windows 电脑上，使用一个自己的私人 OpenAI 隧道与支持 MCP Events 的 Dot 环境，完成了以下实际闭环：专用服务发现 → 云端明确订阅 → 签名的回调挑战通过 → 发送仅一条合成记录 → OpenAI 返回 HTTP 2xx → Dot 原生事件唤醒 → 只读工具返回与投递一致的 task_id → 退订成功、临时回调授权撤销。保留了服务和隧道。另在干净目录运行全部 18 项离线测试。
+
+这个记录只证明所述配置的一条固定无害事件链路已验证，不表示可自动执行任意任务、控制本地文件/命令、回传 Codex 会话或已适合生产使用。真实任务分发需要另行实现用户授权、任务类型白名单和可靠回执。不会公开本次实际凭证、专用 ID、运行状态或回调路径内容。
+
+## 快速选择：正常网络还是 Fake-IP / 本机代理
+
+先具备自己的私人 Tunnel、受限 runtime key、官方客户端和支持事件的 ChatGPT 工作区，后进行以下操作。**不需要对外开放本机端口，也不需要使用内置 demo。**
+
+### A. 正常网络（本地 DNS 得到公有地址，能直接连 HTTPS）
+
+    .\Start-Local.ps1
+    python -B dot_events.py tunnel --client "C:\path\to\tunnel-client.exe" --id "tunnel_YOUR_ID"
+
+### B. 已有、可信的本机 HTTP 代理（例如使用 Fake-IP 的代理网络）
+
+在首次启动时就显式选定代理出口，避免隧道已通却回调不能发送。以下以任意示例端口 12345 演示，必须替换为自己核实的本机 HTTP 代理端口：
+
+    $ProxyPort = 12345
+    .\Start-Local.ps1 -CallbackProxyPort $ProxyPort
+    python -B dot_events.py tunnel --client "C:\path\to\tunnel-client.exe" --id "tunnel_YOUR_ID" --control-proxy "http://127.0.0.1:$ProxyPort"
+
+两条不同的网络路径：
+- --control-proxy：官方隧道客户端连接 OpenAI 控制面（取元数据、轮询等）。
+- -CallbackProxyPort：本服务发起经签名的 OpenAI MCP Events 回调，使用受限、验证过的 HTTPS DNS + 数字公有 IP CONNECT 和 TLS SNI 校验。只有精确可信 OpenAI webhook 主机及固定路径前缀可用。
+
+两项可独立按需要启用。如果已经在 direct 模式启动，本地明确停止自己的服务进程后，同一端口、同一状态目录使用代理参数重启即可，无需重新安装或重建隧道。不会把整个系统的代理或 DNS 设置修改成上述配置。若此前是内置 demo，遵守第 3 节的单客户端切换规则。
+
+**还没有订阅就不会自动派发任务。** 本例的真实 ChatGPT 回调域已确认是 connectors.api.openai.com。若你明确同意仅此精确 OpenAI 域的签名回调，可在刚启动服务后、首次云端订阅前直接执行以下命令，避免故意触发首次拒绝：
+
+    python -B dot_events.py allow-host connectors.api.openai.com
+
+然后重扫插件、在目标云端会话明确订阅，完成签名挑战后才发送一次合成事件。其他未授权域仍会安全拒绝，须另行核实，不能直接放行。检查 2xx 与实际 Dot 唤醒两者，不将普通 RPC 当作事件闭环。
+
+## 这是什么
+
+    本地可信生产者 → 私有测试队列 → 签名 HTTPS webhook → 已订阅的 ChatGPT / Dot
+                                       ↕
+                      私有 OpenAI Secure MCP Tunnel
+                      上游发现、订阅、退订、读取测试记录
+
+两条链路不能混为一谈：
+
+- MCP RPC 成功（例如工具可列出或可调用），仅表示 ChatGPT 能访问本地服务。
+- MCP Events 则要求云端会话主动订阅、签名回调验证成功、事件获得 2xx 接收回执，并实际在目标会话产生预期反应。HTTP 2xx 也不代表任务执行成功。
+
+目前只有 job.ready，固定队列 owner-test，载荷为 task_id、queue_id、固定的 connectivity_probe 类型；只有 get_test_task 一个只读工具。不存在任意文件读取、写入、Shell、邮箱、自动回传外部会话或从事件中执行任意任务的功能。
+
+## 先决条件
+
+- Windows 10/11，Python 3.13 或更新版本（无需 pip 安装）。
+- 可用的 OpenAI Secure MCP Tunnel 与官方 tunnel-client。配置基于 v0.0.23；其他版本请核对官方文档。
+- 支持云端运行和 MCP Events 的 ChatGPT 工作区、账号及自己的私人 MCP 插件。不同账号、客户端、工作区可能尚不提供事件订阅。
+- 本地私用的 tunnel ID、项目受限 runtime API key。不得把 key 发给模型、贴进命令行或发布到仓库。
+- 同一个 Windows 私有账户操作服务和生产者；只面向单一可信账号，不作为公开多人 API。
+
+若没有隧道，先阅读[官方 Secure MCP Tunnel 指南](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)在自己的组织或项目中创建并取得受限 runtime key，再下载对应架构的[官方客户端](https://github.com/openai/tunnel-client/releases/tag/v0.0.23)。本文不假定功能对所有账号开放。MCP Events 与普通 Responses API 的计费、权限属于不同服务条件。
+
+## 1. 本地离线验收
+
+解压源码，在本目录打开 PowerShell：
+
+    python -B -m unittest -v test_dot_events
+
+18 项测试在独立临时目录中启动真实的 Windows 回环 HTTP 进程、后台启动器及模拟回调端，并测试 DoH 公有 IP/私有地址阻断、TLS 主机名和数字 IP 代理出口；测试结束只停止自己创建的测试进程。除本机回环连接之外，测试不访问真实远端，不需要真实 tunnel key。
+
+## 2. 启动专用测试服务（先服务，后隧道）
+
+    .\Start-Local.ps1
+    python -B dot_events.py status
+
+启动脚本使用 Windows 隐藏后台进程；输出服务 PID 和本地 URL。若 PowerShell 策略不允许运行脚本，直接运行 python -B dot_events.py serve 即可先前台验证，不需要修改系统策略。端口由操作系统首次挑选，服务只监听 127.0.0.1，再次启动复用其端口。关闭或重启电脑不会自动启动该程序。
+
+状态和当前 Windows 用户 DPAPI 加密的桥接/生产者凭据保存于 %LOCALAPPDATA%\DotTaskEvents-Probe，默认不在源代码目录。不要使用 --state 把运行状态放进 Git 工作树，不要共享这一目录。本程序的生产者与隧道使用不同的随机凭据；生产者凭据不会由 MCP 暴露。首次 status 应无活动订阅、无已授权回调域名。
+
+## 3. 接上私人隧道
+
+如果已有内置 demo 正在运行，推荐新建单独的隧道验证；或者，在准备好替换命令和受限 key 后，仅停止已核实为同一个 tunnel ID 的原 demo 进程。不要按进程名称批量终止，不要让两个客户端竞争同一个 ID。
+
+    python -B dot_events.py tunnel --client "C:\path\to\tunnel-client.exe" --id "tunnel_YOUR_ID"
+
+必须改成自己的实际路径和 ID。若现有控制面明确使用本地 HTTP 代理，可附加 --control-proxy http://127.0.0.1:<port>（替换端口）。需要本机交互时，终端中的受限 key 会隐藏输入；也可在本机安全配置 CONTROL_PLANE_API_KEY。不得把密钥写到命令行、文件或教程。再次输入 SWITCH 才启动客户端。该辅助命令前台运行用于观察启动，不会自动终止旧进程、修改已有配置或注册开机自启。
+
+实际机制是将内置 demo 模式替换为 --mcp.server-url=http://127.0.0.1:<local-port>/mcp。它与 --embedded-stateless-mcp-stub 互斥。辅助命令使用 v0.0.23 支持的 --mcp.extra-headers 与 --mcp.oauth-discovery=disabled，通过独立桥接凭据认证本地上游。OpenAI 控制面仍需要你的受限 runtime key。
+
+在私人 ChatGPT 插件配置页面按平台流程选择 Tunnel，填写自己的 tunnel ID，创建或重新扫描现有私人插件。若只需此样例的受保护本地静态凭据，可按平台允许的无额外 OAuth 模式配置插件；这不意味着公开 HTTP 服务无需认证。任何公开或团队共享方案都需要正式用户身份与资源级授权。本示例不可共享给不受信任的账户。
+
+## 4. 测一条事件（先经过授权和验证）
+
+1. 在插件详情确认工具 get_test_task 以及事件 job.ready 均出现。只看到工具时，先检查工作区是否支持 cloud/Events、插件是否重扫成功。不要只靠一次 echo 成功判断可以唤醒 Dot。
+2. 若你明确同意进行这次精确 OpenAI 回调验证，本机先执行 python -B dot_events.py allow-host connectors.api.openai.com。这是本次实测和公开互操作报告都已确认的接收主机，不需要第一次订阅故意失败。该操作只允许域名，不发送事件。
+3. 在加载了插件的私人云端会话明确提出：请订阅 job.ready，queue_id 为 owner-test。只在收到一条合成连通性记录时读取 get_test_task，并在此会话报告 task_id；不执行其他动作。
+4. 本机执行 python -B dot_events.py status。签名挑战匹配后 active_subscriptions 应为 1。若实际请求了其他未授权域，则服务默认拒绝，不向其发送任何请求；status 仅展示 requested_host。不要信任任意自报域名，先从可信官方/工作区渠道核实；无法核实时停止测试。该行为是安全保护，不要求二次安装。代理出口还只允许上述精确官网 MCP Events 路径。
+5. 仅主动生成一个固定合成记录，例如 python -B dot_events.py emit probe-202601010001。相同 task_id 只记录一次；未有订阅时创建的记录不会重放。status 里的 received 表示 HTTPS 2xx；必须检查原目标会话实际报告同一编号才算闭环。
+6. 在 ChatGPT 停止监控，然后执行 python -B dot_events.py status 检查退订，或者执行 python -B dot_events.py disable 立即撤销全部回调授权。终止服务只使用自己记录的 PID。需要回退原 demo 时按你原来核实过的命令恢复。
+
+服务只允许已授权的精确回调域名、HTTPS 443，以及通过安全 DNS/IP 判定的公有地址；连接已验证的 IP，保留原始域名进行 TLS 校验，不跟随重定向。验证与事件发送均执行这些检查。默认回调直接出站；控制面 proxy 不是 webhook proxy。若所在受信网络使用 Fake-IP 或需代理，不能把保留或私人 IP 当成公有地址。这个示例另提供仅针对 ChatGPT 单一已核实回调主机和 webhook 路径的受限可选出口。先仅停止本示例服务原 PID，保留状态与原端口，再运行：
+
+    .\Start-Local.ps1 -CallbackProxyPort <你的可信本机HTTP代理端口>
+    
+将尖括号参数替换为本机代理端口。此选项不改变系统代理、DNS 或其他服务，也不自动批准回调域。它通过 TLS 验证的 Cloudflare DoH 查询精确 connectors.api.openai.com，验证 A 与 AAAA 公有地址，通过代理数字 IP CONNECT 并校验目标 TLS 主机名。仅允许 /webhook/mcp-events/<opaque-id> 路径，拒绝非该主机、任意 URL 和重定向。该路径来自公开的 MCP Events 实际互操作报告，协议若改变应重新核实，而不是放宽校验。手动核实并授权此精确域，实际订阅仍须挑战验证。如果出口不可验证或代理未经授权，停止。不关闭任何 TLS/IP 防护。
+
+## 实现与边界
+
+- MCP 2025-03-26 Streamable HTTP + 实验性 MCP Events 扩展：initialize、tools/list、tools/call、events/list、events/subscribe、events/unsubscribe。
+- 有限 TTL（默认 24 小时）、队列过滤、SQLite 持久化、幂等 ID 与续订、短时双签 key 轮换。无历史回放或 MCP 2.0/SSE 支持。
+- 采用 Standard Webhooks HMAC 签发唯一 ID、当前签名时间和原始 JSON 字节。暂时故障最多三次、指数退避，事件 ID 不变；410/413 不重试。进程在发送中异常退出会留下未知送达状态，不盲目重新发送。
+- Windows 离线验收及上述一条真实 Dot 事件闭环已通过。其他用户仍需具备支持云端订阅的独立工作区，核验自己的事件流程；不承诺所有 Dot 或客户端具备该能力。
+- 非正式产品，不提供多账户隔离、通用任务执行、共享桥接密钥、任意 webhook 目标或未经审核的扩展。真实业务仍需用户和资源授权、明确任务类型、独立任务状态及确认回执。
+
+安全问题请勿把真实日志、状态库或凭据贴入公开 issue。移除测试环境时先退订和撤销回调许可，再停止自己创建的程序。
+
+## 许可
+
+MIT License。参见 LICENSE。
+
+[OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events) · [Tunnel Client v0.0.23 配置](https://github.com/openai/tunnel-client/blob/v0.0.23/docs/configuration.md) · [MCP Streamable HTTP](https://modelcontextprotocol.io/specification/2025-03-26/basic/transports) · [Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks) · [Cloudflare DoH](https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/make-api-requests/) · [MCP Events 互操作报告](https://github.com/modelcontextprotocol/experimental-ext-triggers-events/issues/8)。
