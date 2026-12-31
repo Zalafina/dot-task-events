@@ -4,6 +4,18 @@ A private Windows task-proposal CLI and MCP Events connectivity example for Chat
 
 这个项目演示本地程序怎样通过 MCP Events 通知 ChatGPT / Dot，并提供可重复安装的全局 dot-task 命令。它会登记待作者确认的任务提案，不会执行任意命令或自行获得执行权限。
 
+## Fork 扩展（`Zalafina/dot-task-events`）
+
+本 Fork 在完整保留上游 `keji94/dot-task-events v0.2.0` 安全边界与向后兼容性的前提下，新增两项增量能力：
+
+1. **受控双向控制面状态回执（`report_task_status`）**：
+   - 新增 MCP 工具 `report_task_status(task_id, state, reason?, summary?, result_path?, model_used?)`，`state ∈ {accepted, running, needs_approval, blocked, completed, failed}`，工具注解为 `readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false`（与 `get_task_proposal` 共享同一活跃订阅送达门禁，拒绝未送达/退订任务，不执行任何命令、不授予执行权限）；
+   - 状态详情经当前 Windows 用户 DPAPI 加密落盘于增量表 `proposal_reports`（零迁移兼容旧 `state.sqlite`）；
+   - `dot-task status` 额外返回 `"status_reporting": true`（`service_version` 仍为 `"0.2.0"` 以兼容既有 CLI/脚本）；`dot-task status <task_id>` 返回完整 `reported_status`，`dot-task list` 返回紧凑版 `reported_status`（`state` / `updated_at` / `reason` / `model_used`，防 50 条超 64 KB 本地响应上限）。
+2. **可选局域网代理主机（默认仍为 `127.0.0.1`）**：
+   - `serve` 新增 `--callback-proxy-host`（默认 `127.0.0.1`，校验为合法单播数值 IP）；
+   - `tunnel` 新增 `--allow-non-loopback-proxy`（显式开关，默认仍仅允许 `127.0.0.1` 控制面代理）。
+
 
 ## Windows 一次安装，以后任意目录直接使用 dot-task（v0.2.0）
 
