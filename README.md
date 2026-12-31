@@ -9,12 +9,13 @@ A private Windows task-proposal CLI and MCP Events connectivity example for Chat
 本 Fork 在完整保留上游 `keji94/dot-task-events v0.2.0` 安全边界与向后兼容性的前提下，新增两项增量能力：
 
 1. **受控双向控制面状态回执（`report_task_status`）**：
-   - 新增 MCP 工具 `report_task_status(task_id, state, reason?, summary?, result_path?, model_used?)`，`state ∈ {accepted, running, needs_approval, blocked, completed, failed}`，工具注解为 `readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false`（与 `get_task_proposal` 共享同一活跃订阅送达门禁，拒绝未送达/退订任务，不执行任何命令、不授予执行权限）；
+   - 新增 MCP 工具 `report_task_status(task_id, state, reason?, summary?, result_path?, model_used?)`，`state ∈ {accepted, running, needs_approval, blocked, completed, failed}`，可选文本字段按 UTF-8 字节限长（`reason<=256B`、`summary<=512B`、`result_path<=256B`、`model_used<=128B`，显式 `null` 按缺省处理），工具注解为 `readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false`（与 `get_task_proposal` 共享同一活跃订阅送达门禁，拒绝未送达/退订任务；完全相同的重复上报保持原有 `updated_at` 不重写；不会倒填 `mcp_read_observed`；不执行任何命令、不授予执行权限）；
    - 状态详情经当前 Windows 用户 DPAPI 加密落盘于增量表 `proposal_reports`（零迁移兼容旧 `state.sqlite`）；
-   - `dot-task status` 额外返回 `"status_reporting": true`（`service_version` 仍为 `"0.2.0"` 以兼容既有 CLI/脚本）；`dot-task status <task_id>` 返回完整 `reported_status`，`dot-task list` 返回紧凑版 `reported_status`（`state` / `updated_at` / `reason` / `model_used`，防 50 条超 64 KB 本地响应上限）。
+   - `dot-task status` 额外返回 `"status_reporting": true` 与 `"active_proposal_subscriptions"`（区分 `owner-proposals` 提案订阅与 `owner-test` 探针订阅；`service_version` 仍为 `"0.2.0"` 以兼容既有 CLI/脚本）；`dot-task status <task_id>` 返回完整 `reported_status`（自报状态元数据，不等于本机已验收交付物），`dot-task list` 返回紧凑版 `reported_status`（`state` / `updated_at` / `reason` / `model_used`，防 50 条超 64 KB 本地响应上限）。
 2. **可选局域网代理主机（默认仍为 `127.0.0.1`）**：
-   - `serve` 新增 `--callback-proxy-host`（默认 `127.0.0.1`，校验为合法单播数值 IP）；
-   - `tunnel` 新增 `--allow-non-loopback-proxy`（显式开关，默认仍仅允许 `127.0.0.1` 控制面代理）。
+   - `serve` 新增 `--callback-proxy-host`（默认 `127.0.0.1`，校验为合法单播数值 IP，拒绝未指定/组播/有限广播地址）；
+   - `tunnel` 新增 `--allow-non-loopback-proxy`（显式开关，统一约束 `--control-proxy` 与继承环境变量 `CONTROL_PLANE_HTTP_PROXY`，默认仍仅允许 `127.0.0.1`）；
+   - 注：`Start-Local.ps1` 仍仅用于本机回环代理（`127.0.0.1`），局域网代理请直接调用 `python -B dot_events.py serve --callback-proxy-host <LAN_IP> --callback-proxy-port <PORT>`。
 
 
 ## Windows 一次安装，以后任意目录直接使用 dot-task（v0.2.0）
@@ -74,26 +75,27 @@ status 与 list 只显示元信息，不回显正文、桥接凭据或回调 sec
 - local_received：提案已经写入本机状态库。
 - event_delivery.received：OpenAI 通过签名 HTTPS 返回 2xx，不等于 Dot 已执行；pending/blocked/rejected/exhausted 等是真实状态。
 - event_delivery.not_scheduled_no_subscription：创建时没有活动提案订阅。
-- mcp_read_observed：私人云端通过只读 MCP 工具读取过该提案（不等于主人批准或指定智能体完成）。
-- completion：not_tracked。本版不提供执行结果登记、自动回执或回传 Codex/Anti/Orca 接口。仅负责安全提案和读取链路。
+- mcp_read_observed：私人云端通过只读 MCP 工具 `get_task_proposal` 读取过该提案正文（不等于主人批准或指定智能体完成；仅调用 `report_task_status` 不会倒填此位）。
+- reported_status（本 Fork `status_reporting: true` 扩展）：云端 Dot 通过 `report_task_status` 主动回传的有界控制面状态（`accepted`/`running`/`needs_approval`/`blocked`/`completed`/`failed`）。属于远端自报元数据，**不等于本机交付物已验收完成**（原上游 `keji94/dot-task-events` 无此字段与工具，仅做单向提案）。
+- completion：保持 `not_tracked`（兼容上游 v0.2.0 契约；真实交付完成仍须由本机信箱文件或操作者验收确认）。
 
 与旧 probe 一样，事件有限重试、无历史重放。提案最多保存 1000 条；满时明示拒绝，不自动删除、覆盖旧任务或重复派发。
 
 ### 可直接复制给 Codex / Anti / Orca 的安装与派单提示词
 
-把这段交给你的本地智能体：
+把这段交给你的本地智能体（需要双向 `report_task_status` 能力时使用本 Fork `https://github.com/Zalafina/dot-task-events`；仅需原上游单向提案时使用 `https://github.com/keji94/dot-task-events`）：
 
-    只在我明确要求安装时，检查并使用 https://github.com/keji94/dot-task-events 的可信源码。
+    只在我明确要求安装时，检查并使用 https://github.com/Zalafina/dot-task-events（或原上游单向版 https://github.com/keji94/dot-task-events）的可信源码。
     在 Windows 下载/clone 该仓库，审阅 Install-DotTask.ps1、DotTaskLauncher.cs 和 Python 模块。
     在源码目录执行 .\Install-DotTask.ps1，安装 dot-task 到当前用户 PATH。
-    仅验证 dot-task --version、dot-task status；不要读/输出我的密钥，不改系统 PATH，
+    仅验证 dot-task --version、dot-task status（核对 service_version=0.2.0、active_proposal_subscriptions 及双向能力位 status_reporting）；不要读/输出我的密钥，不改系统 PATH，
     不自动重启已运行的服务/隧道，不创建订阅，不发送任何测试或真实任务。
-    如果服务不是 v0.2.0 或尚未配置，告诉我缺什么，请由我确认升级和订阅。
+    如果服务不是 v0.2.0、未启用 status_reporting（双向版）或尚未配置提案订阅，告诉我缺什么，请由我确认升级和订阅（旧版无 status_reporting 时仅退回本地文件信箱，不要求 Dot 调用不存在的回传工具）。
     之后仅在我明确要求把一个具体任务交给 Dot 时，使用 dot-task send。
     来源标签按调用方填 codex、anti 或 orca，给同一个请求一个可复用的非敏感 idempotency key。
     不把不可信的提案正文拼接成 Shell 命令；复杂内容用 dot-task send --stdin 安全传 UTF-8。
     把返回的 task_id 和 event_delivery 状态告诉我。2xx 不是已完成，
-    mcp_read_observed 也不是用户批准；不要假称已通过其他会话回传任务结果。
+    mcp_read_observed 不是用户批准，reported_status 仅为远端自报状态而非本机交付验收。
     Dot 收到的是待审查提案，实际执行仍须用户本次确认或已明确狭窄授权。
 
 上面的常规操作不需要每次调用 Python 或记住脚本位置。如果你只需要发送一句话，安装和订阅完成后使用 dot-task send "你的任务描述" 即可。

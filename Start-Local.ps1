@@ -11,7 +11,8 @@ try {
       if ($LASTEXITCODE -eq 0) { $existing = $raw | ConvertFrom-Json }
     } catch { }
     if ($null -ne $existing) {
-      if ([int]$existing.callback_proxy_port -ne $CallbackProxyPort) {
+      $expectedHost = if ($CallbackProxyPort) { '127.0.0.1' } else { $null }
+      if ([int]$existing.callback_proxy_port -ne $CallbackProxyPort -or $existing.callback_proxy_host -ne $expectedHost) {
         throw 'Service is running with different callback transport settings. Stop only its verified PID before changing the mode; no process was changed.'
       }
       $raw; return

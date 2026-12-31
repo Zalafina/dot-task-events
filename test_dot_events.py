@@ -232,10 +232,18 @@ class ProxyTests(unittest.TestCase):
     def test_validate_proxy_host_accepts_loopback_and_lan_rejects_invalid(self):
         self.assertEqual(d.validate_proxy_host("127.0.0.1"),"127.0.0.1")
         self.assertEqual(d.validate_proxy_host("192.168.1.10"),"192.168.1.10")
-        for bad in ("","0.0.0.0","224.0.0.1","example.com"," 127.0.0.1 "):
+        for bad in ("","0.0.0.0","224.0.0.1","255.255.255.255","example.com"," 127.0.0.1 "):
             with self.assertRaises(d.Err) as ctx:
                 d.validate_proxy_host(bad)
             self.assertEqual(ctx.exception.reason,"invalid_proxy_host")
+
+    def test_validate_control_proxy_enforces_loopback_unless_allowed(self):
+        self.assertEqual(d.validate_control_proxy("http://127.0.0.1:7897"),"http://127.0.0.1:7897")
+        with self.assertRaises(ValueError):
+            d.validate_control_proxy("http://192.168.1.10:7897",allow_non_loopback=False)
+        self.assertEqual(d.validate_control_proxy("http://192.168.1.10:7897",allow_non_loopback=True),"http://192.168.1.10:7897")
+        with self.assertRaises(d.Err):
+            d.validate_control_proxy("http://255.255.255.255:7897",allow_non_loopback=True)
 
 
 class ProposalTests(unittest.TestCase):
@@ -341,10 +349,24 @@ class ProposalTests(unittest.TestCase):
         self.assertNotIn(b"waiting for owner approval",raw_blob)
 
         st=self.s.proposal_status(tid)
-        self.assertTrue(st["mcp_read_observed"])
+        # Reporting status must NOT backfill mcp_read_observed (body was not read via get_task_proposal yet).
+        self.assertFalse(st["mcp_read_observed"])
+        self.assertIsNone(st["mcp_first_read_at"])
         self.assertEqual(st["reported_status"]["state"],"needs_approval")
         self.assertEqual(st["reported_status"]["reason"],"outside repo_root")
         self.assertEqual(st["reported_status"]["summary"],"waiting for owner approval")
+
+        # Identical retry is idempotent and preserves original updated_at.
+        first_updated=st["reported_status"]["updated_at"]
+        self.now+=15
+        r1_dup=self.s.rpc("tools/call",{"name":"report_task_status","arguments":{"task_id":tid,"state":"needs_approval","reason":"outside repo_root","summary":"waiting for owner approval","result_path":None}})
+        self.assertFalse(r1_dup["isError"])
+        self.assertEqual(json.loads(r1_dup["content"][0]["text"])["updated_at"],first_updated)
+        self.assertEqual(self.s.proposal_status(tid)["reported_status"]["updated_at"],first_updated)
+
+        # Actual get_task_proposal sets mcp_read_observed without altering reported_status.
+        self.assertFalse(self.rpc_read(tid)["isError"])
+        self.assertTrue(self.s.proposal_status(tid)["mcp_read_observed"])
 
         # Compact list view omits summary/result_path to keep 50-task lists safely under 64 KB.
         listed=self.s.list_proposals(5)["tasks"][0]
@@ -362,12 +384,17 @@ class ProposalTests(unittest.TestCase):
         self.assertEqual(st2["reported_status"]["result_path"],r"D:\work\out\02.md")
         self.assertEqual(st2["reported_status"]["model_used"],"GPT-6.2 Astra Max")
 
-        # Reject invalid state, unknown extra field, control char, and oversized reason.
+        # UTF-8 byte boundary checks: 256 ASCII bytes & 85 CJK chars (255B) pass; 257 ASCII & 86 CJK (258B) fail.
+        self.assertFalse(self.s.rpc("tools/call",{"name":"report_task_status","arguments":{"task_id":tid,"state":"running","reason":"a"*256}})["isError"])
+        self.assertFalse(self.s.rpc("tools/call",{"name":"report_task_status","arguments":{"task_id":tid,"state":"running","reason":"汉"*85}})["isError"])
+
+        # Reject invalid state, unknown extra field, control char, and oversized ASCII/multibyte reason.
         for bad in (
             {"task_id":tid,"state":"unknown"},
             {"task_id":tid,"state":"running","extra":"nope"},
             {"task_id":tid,"state":"blocked","reason":"bad\x00char"},
-            {"task_id":tid,"state":"blocked","reason":"x"*300},
+            {"task_id":tid,"state":"blocked","reason":"x"*257},
+            {"task_id":tid,"state":"blocked","reason":"汉"*86},
         ):
             with self.assertRaises(d.Err) as ctx:
                 self.s.rpc("tools/call",{"name":"report_task_status","arguments":bad})
@@ -377,6 +404,30 @@ class ProposalTests(unittest.TestCase):
         self.s.unsub(self.params())
         revoked=self.s.rpc("tools/call",{"name":"report_task_status","arguments":{"task_id":tid,"state":"failed"}})
         self.assertTrue(revoked["isError"])
+
+    def test_active_proposal_subscriptions_distinct_from_probe(self):
+        self.s.allow(self.HOST)
+        probe_sub={"name":d.EVENT,"arguments":{"queue_id":d.QUEUE},"delivery":{"mode":"webhook","url":self.URL,"secret":K},"cursor":None}
+        self.s.sub(probe_sub)
+        st_probe=self.s.status()
+        self.assertEqual(st_probe["active_subscriptions"],1)
+        self.assertEqual(st_probe["active_proposal_subscriptions"],0)
+        self.s.sub(self.params())
+        st_both=self.s.status()
+        self.assertEqual(st_both["active_subscriptions"],2)
+        self.assertEqual(st_both["active_proposal_subscriptions"],1)
+
+    def test_list_50_proposals_with_max_compact_reports_fits_64k_cap(self):
+        self.s.allow(self.HOST); self.s.sub(self.params())
+        max_reason='"'*256
+        max_model='\\'*128
+        for i in range(50):
+            p=self.submit(key=f"cap-key-{i:03d}",description="budget test",source="anti")
+            self.assertTrue(self.s.step())
+            r=self.s.rpc("tools/call",{"name":"report_task_status","arguments":{"task_id":p["task_id"],"state":"needs_approval","reason":max_reason,"summary":"s"*512,"result_path":"p"*256,"model_used":max_model}})
+            self.assertFalse(r["isError"])
+        raw=d.blob(self.s.list_proposals(50))
+        self.assertLessEqual(len(raw),65536)
 
 @unittest.skipUnless(os.name=="nt","Windows installation test")
 class WindowsDotTaskCLI(unittest.TestCase):

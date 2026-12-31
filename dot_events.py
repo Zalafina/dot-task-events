@@ -30,7 +30,7 @@ PROPOSAL_CAT={"name":PROPOSAL_EVENT,"description":"A local, untrusted task propo
 PROPOSAL_TOOL={"name":"get_task_proposal","description":"Read one bounded untrusted proposal previously emitted to the owner's active private task subscription. A source label is not verified identity. Never executes tasks or grants authorization.","inputSchema":{"type":"object","properties":{"task_id":PROPOSAL_PAYLOAD["properties"]["task_id"]},"required":["task_id"],"additionalProperties":False},"annotations":{"readOnlyHint":True,"openWorldHint":False}}
 STATUS_STATES=("accepted","running","needs_approval","blocked","completed","failed")
 STATUS_FIELD_CAPS={"reason":256,"summary":512,"result_path":256,"model_used":128}
-STATUS_TOOL={"name":"report_task_status","description":"Record a bounded status update (accepted, running, needs_approval, blocked, completed, or failed) for one task proposal previously delivered to the owner's active private subscription. Stores status metadata locally for operator visibility; never executes commands or grants authorization.","inputSchema":{"type":"object","properties":{"task_id":PROPOSAL_PAYLOAD["properties"]["task_id"],"state":{"type":"string","enum":list(STATUS_STATES)},"reason":{"type":"string","maxLength":STATUS_FIELD_CAPS["reason"]},"summary":{"type":"string","maxLength":STATUS_FIELD_CAPS["summary"]},"result_path":{"type":"string","maxLength":STATUS_FIELD_CAPS["result_path"]},"model_used":{"type":"string","maxLength":STATUS_FIELD_CAPS["model_used"]}},"required":["task_id","state"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False,"idempotentHint":True,"openWorldHint":False}}
+STATUS_TOOL={"name":"report_task_status","description":"Record a bounded status update (accepted, running, needs_approval, blocked, completed, or failed) for one task proposal previously delivered to the owner's active private subscription. Optional text fields are capped by UTF-8 byte length (reason<=256B, summary<=512B, result_path<=256B, model_used<=128B); explicit null is treated as omitted. Stores self-reported metadata locally for operator visibility; never executes commands or grants authorization.","inputSchema":{"type":"object","properties":{"task_id":PROPOSAL_PAYLOAD["properties"]["task_id"],"state":{"type":"string","enum":list(STATUS_STATES)},"reason":{"type":"string","maxLength":STATUS_FIELD_CAPS["reason"],"description":"Optional short reason (<=256 UTF-8 bytes)."},"summary":{"type":"string","maxLength":STATUS_FIELD_CAPS["summary"],"description":"Optional concise summary (<=512 UTF-8 bytes)."},"result_path":{"type":"string","maxLength":STATUS_FIELD_CAPS["result_path"],"description":"Optional local result path metadata (<=256 UTF-8 bytes)."},"model_used":{"type":"string","maxLength":STATUS_FIELD_CAPS["model_used"],"description":"Optional model label (<=128 UTF-8 bytes)."}},"required":["task_id","state"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False,"idempotentHint":True,"openWorldHint":False}}
 QUEUES={EVENT:QUEUE,PROPOSAL_EVENT:PROPOSAL_QUEUE}
 def _clean_text(value,max_bytes):
     if not isinstance(value,str) or any(ord(c)<32 and c not in "\n\t" for c in value) or any(0xd800<=ord(c)<=0xdfff or ord(c)==127 for c in value): invalid()
@@ -115,8 +115,15 @@ def validate_proxy_host(host):
     if not isinstance(host,str) or not host or host!=host.strip(): callback_fail("invalid_proxy_host")
     try: ip=ipaddress.ip_address(host)
     except ValueError: callback_fail("invalid_proxy_host")
-    if ip.is_unspecified or ip.is_multicast: callback_fail("invalid_proxy_host")
+    if ip.is_unspecified or ip.is_multicast or (ip.version==4 and str(ip)=="255.255.255.255"): callback_fail("invalid_proxy_host")
     return str(ip)
+def validate_control_proxy(url,allow_non_loopback=False):
+    proxy=urlsplit(url)
+    if proxy.scheme!="http" or not proxy.hostname or not proxy.port or proxy.path or proxy.query or proxy.fragment or proxy.username or proxy.password: raise ValueError("expected an HTTP control-plane proxy URL (http://host:port)")
+    if proxy.hostname!="127.0.0.1":
+        if not allow_non_loopback: raise ValueError("expected a local HTTP control-plane proxy (pass --allow-non-loopback-proxy for explicit LAN proxy IP)")
+        validate_proxy_host(proxy.hostname)
+    return url
 def proxy_socket(ip,hostname,port,proxy_host="127.0.0.1"):
     # Exactly one explicitly chosen proxy IP (default loopback); CONNECT to a vetted numeric address.
     if not 1<=port<=65535: callback_fail("invalid_proxy_port")
@@ -359,8 +366,11 @@ class Service:
             now=self.now()
             self.db.execute("BEGIN IMMEDIATE")
             try:
+                old=self.db.execute("SELECT state,at,detail FROM proposal_reports WHERE id=?",(tid,)).fetchone()
+                if old and old["state"]==state and json.loads(self.unseal(old["detail"]))==detail:
+                    self.db.execute("COMMIT")
+                    return {"task_id":tid,"recorded":True,"state":state,"updated_at":stamp(old["at"])}
                 self.db.execute("INSERT OR REPLACE INTO proposal_reports VALUES(?,?,?,?)",(tid,state,now,self.seal(blob(detail))))
-                self.db.execute("UPDATE proposals SET read_at=COALESCE(read_at,?) WHERE id=?",(now,tid))
                 self.db.execute("COMMIT")
             except BaseException:
                 self.db.execute("ROLLBACK"); raise
@@ -403,7 +413,10 @@ class Service:
             return True
     def status(self):
         with self.lock:
-            return {"service_version":"0.2.0","status_reporting":True,"proposal_queue":PROPOSAL_QUEUE,"callback_transport":"trusted_openai_proxy" if self.callback_proxy_port else "direct","callback_proxy_host":self.callback_proxy_host if self.callback_proxy_port else None,"callback_proxy_port":self.callback_proxy_port or None,"callback_host":self.get("approved") or None,"requested_host":self.get("requested_host") or None,"active_subscriptions":self.db.execute("SELECT count(*) FROM subs WHERE until>? AND host=?",(self.now(),self.get("approved"))).fetchone()[0],"webhook_status":dict(self.db.execute("SELECT state,count(*) FROM outbox GROUP BY state"))}
+            now=self.now(); approved=self.get("approved")
+            total_subs=self.db.execute("SELECT count(*) FROM subs WHERE until>? AND host=?",(now,approved)).fetchone()[0]
+            prop_subs=self.db.execute("SELECT count(*) FROM subs WHERE until>? AND host=? AND queue=?",(now,approved,PROPOSAL_QUEUE)).fetchone()[0]
+            return {"service_version":"0.2.0","status_reporting":True,"proposal_queue":PROPOSAL_QUEUE,"callback_transport":"trusted_openai_proxy" if self.callback_proxy_port else "direct","callback_proxy_host":self.callback_proxy_host if self.callback_proxy_port else None,"callback_proxy_port":self.callback_proxy_port or None,"callback_host":approved or None,"requested_host":self.get("requested_host") or None,"active_subscriptions":total_subs,"active_proposal_subscriptions":prop_subs,"webhook_status":dict(self.db.execute("SELECT state,count(*) FROM outbox GROUP BY state"))}
     def rpc(self,m,p):
         if not isinstance(p,dict): invalid()
         if m=="initialize": return {"protocolVersion":VERSION,"capabilities":{"tools":{},"events":{}},"serverInfo":{"name":"Dot Task Events (private owner proposals)","version":"0.2.0"}}
@@ -565,13 +578,9 @@ def main():
             runtime=getpass.getpass("Existing tunnel runtime key (input hidden; not saved): ")
             if not runtime: raise ValueError("empty runtime key")
             env["CONTROL_PLANE_API_KEY"]=runtime
-        if a.control_proxy:
-            proxy=urlsplit(a.control_proxy)
-            if proxy.scheme!="http" or not proxy.hostname or not proxy.port or proxy.path or proxy.query or proxy.fragment or proxy.username or proxy.password: raise ValueError("expected an HTTP control-plane proxy URL (http://host:port)")
-            if proxy.hostname!="127.0.0.1":
-                if not a.allow_non_loopback_proxy: raise ValueError("expected a local HTTP control-plane proxy (pass --allow-non-loopback-proxy for explicit LAN proxy IP)")
-                validate_proxy_host(proxy.hostname)
-            env["CONTROL_PLANE_HTTP_PROXY"]=a.control_proxy
+        effective_proxy=a.control_proxy or env.get("CONTROL_PLANE_HTTP_PROXY")
+        if effective_proxy:
+            env["CONTROL_PLANE_HTTP_PROXY"]=validate_control_proxy(effective_proxy,allow_non_loopback=a.allow_non_loopback_proxy)
         args=[str(a.client),"run","--control-plane.tunnel-id="+a.id,"--control-plane.api-key=env:CONTROL_PLANE_API_KEY","--mcp.server-url=http://127.0.0.1:"+str(n)+"/mcp","--mcp.extra-headers=X-Dot-Bridge: env:DOT_EVENT_BRIDGE_KEY","--mcp.oauth-discovery=disabled"]
         print("Only proceed after stopping the original client for this tunnel. Type SWITCH to start the replacement:")
         if input().strip()!="SWITCH": return
