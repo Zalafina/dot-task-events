@@ -28,11 +28,33 @@ PROPOSAL_SCOPE={"type":"object","properties":{"queue_id":{"type":"string","enum"
 PROPOSAL_PAYLOAD={"type":"object","properties":{"queue_id":{"type":"string","enum":[PROPOSAL_QUEUE]},"task_id":{"type":"string","pattern":r"^task-[a-f0-9]{32}$"},"kind":{"type":"string","enum":["task_proposal"]}},"required":["queue_id","task_id","kind"],"additionalProperties":False}
 PROPOSAL_CAT={"name":PROPOSAL_EVENT,"description":"A local, untrusted task proposal is ready for owner review. It does not authorize execution.","delivery":["webhook"],"inputSchema":PROPOSAL_SCOPE,"payloadSchema":PROPOSAL_PAYLOAD}
 PROPOSAL_TOOL={"name":"get_task_proposal","description":"Read one bounded untrusted proposal previously emitted to the owner's active private task subscription. A source label is not verified identity. Never executes tasks or grants authorization.","inputSchema":{"type":"object","properties":{"task_id":PROPOSAL_PAYLOAD["properties"]["task_id"]},"required":["task_id"],"additionalProperties":False},"annotations":{"readOnlyHint":True,"openWorldHint":False}}
+STATUS_STATES=("accepted","running","needs_approval","blocked","completed","failed")
+STATUS_FIELD_CAPS={"reason":256,"summary":512,"result_path":256,"model_used":128}
+STATUS_TOOL={"name":"report_task_status","description":"Record a bounded status update (accepted, running, needs_approval, blocked, completed, or failed) for one task proposal previously delivered to the owner's active private subscription. Stores status metadata locally for operator visibility; never executes commands or grants authorization.","inputSchema":{"type":"object","properties":{"task_id":PROPOSAL_PAYLOAD["properties"]["task_id"],"state":{"type":"string","enum":list(STATUS_STATES)},"reason":{"type":"string","maxLength":STATUS_FIELD_CAPS["reason"]},"summary":{"type":"string","maxLength":STATUS_FIELD_CAPS["summary"]},"result_path":{"type":"string","maxLength":STATUS_FIELD_CAPS["result_path"]},"model_used":{"type":"string","maxLength":STATUS_FIELD_CAPS["model_used"]}},"required":["task_id","state"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False,"idempotentHint":True,"openWorldHint":False}}
 QUEUES={EVENT:QUEUE,PROPOSAL_EVENT:PROPOSAL_QUEUE}
+def _clean_text(value,max_bytes):
+    if not isinstance(value,str) or any(ord(c)<32 and c not in "\n\t" for c in value) or any(0xd800<=ord(c)<=0xdfff or ord(c)==127 for c in value): invalid()
+    if len(value.encode("utf-8"))>max_bytes: invalid()
+    return value
 def proposal_input(source,text,key):
-    if source not in SOURCES or not isinstance(text,str) or not text.strip() or any(ord(c)<32 and c not in "\n\t" for c in text) or any(0xd800<=ord(c)<=0xdfff or ord(c)==127 for c in text): invalid()
-    if len(text.encode("utf-8"))>MAX_DESCRIPTION_BYTES or not isinstance(key,str) or not KEY.fullmatch(key): invalid()
+    if source not in SOURCES or not isinstance(text,str) or not text.strip(): invalid()
+    _clean_text(text,MAX_DESCRIPTION_BYTES)
+    if not isinstance(key,str) or not KEY.fullmatch(key): invalid()
     return source,text,key
+def status_report_input(args):
+    if not isinstance(args,dict): invalid()
+    allowed={"task_id","state",*STATUS_FIELD_CAPS}
+    if not {"task_id","state"}<=set(args) or not set(args)<=allowed: invalid()
+    tid,state=args["task_id"],args["state"]
+    if not isinstance(tid,str) or not PTID.fullmatch(tid) or not isinstance(state,str) or state not in STATUS_STATES: invalid()
+    detail={}
+    for field,cap in STATUS_FIELD_CAPS.items():
+        val=args.get(field)
+        if val is None: detail[field]=None
+        else:
+            cleaned=_clean_text(val,cap).strip()
+            detail[field]=cleaned or None
+    return tid,state,detail
 def proposal_id(source,key):
     return "task-"+hashlib.sha256(blob([source,key])).hexdigest()[:32]
 
@@ -89,11 +111,18 @@ def approved_public_address(value):
     except ValueError: callback_fail("invalid_dns_address")
     if not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_unspecified or getattr(ip,"ipv4_mapped",None) or getattr(ip,"sixtofour",None) or getattr(ip,"teredo",None) or (ip.version==6 and (ip in ipaddress.ip_network("64:ff9b::/96") or ip in ipaddress.ip_network("64:ff9b:1::/48"))): callback_fail("non_public_address")
     return ip
-def proxy_socket(ip,hostname,port):
-    # Exactly one explicitly chosen local proxy; CONNECT to a vetted numeric address.
+def validate_proxy_host(host):
+    if not isinstance(host,str) or not host or host!=host.strip(): callback_fail("invalid_proxy_host")
+    try: ip=ipaddress.ip_address(host)
+    except ValueError: callback_fail("invalid_proxy_host")
+    if ip.is_unspecified or ip.is_multicast: callback_fail("invalid_proxy_host")
+    return str(ip)
+def proxy_socket(ip,hostname,port,proxy_host="127.0.0.1"):
+    # Exactly one explicitly chosen proxy IP (default loopback); CONNECT to a vetted numeric address.
     if not 1<=port<=65535: callback_fail("invalid_proxy_port")
+    proxy_host=validate_proxy_host(proxy_host)
     ip=approved_public_address(ip)
-    c=http.client.HTTPConnection("127.0.0.1",port,timeout=6)
+    c=http.client.HTTPConnection(proxy_host,port,timeout=6)
     # Python formats IPv6 CONNECT authorities itself.
     c.set_tunnel(str(ip),443)
     try:
@@ -102,10 +131,11 @@ def proxy_socket(ip,hostname,port):
         return c
     except BaseException:
         c.close(); raise
-def openai_public_dns(port,connector=proxy_socket):
+def openai_public_dns(port,connector=proxy_socket,proxy_host="127.0.0.1"):
+    proxy_host=validate_proxy_host(proxy_host)
     ips=[]
     for typ,wanted in (("A",1),("AAAA",28)):
-        conn=connector(DNS_IP,DNS_HOST,port)
+        conn=connector(DNS_IP,DNS_HOST,port) if proxy_host=="127.0.0.1" else connector(DNS_IP,DNS_HOST,port,proxy_host=proxy_host)
         try:
             conn.request("GET","/dns-query?name="+OPENAI_WEBHOOK_HOST+"&type="+typ,headers={"Host":DNS_HOST,"Accept":"application/dns-json"})
             r=conn.getresponse()
@@ -124,15 +154,16 @@ def openai_public_dns(port,connector=proxy_socket):
         finally: conn.close()
     if not ips: callback_fail("dns_error")
     return ips
-def trusted_proxy_post(url,body,heads,port,resolver=openai_public_dns,connector=proxy_socket):
+def trusted_proxy_post(url,body,heads,port,resolver=openai_public_dns,connector=proxy_socket,proxy_host="127.0.0.1"):
+    proxy_host=validate_proxy_host(proxy_host)
     h,path=address(url)
     # This route is specifically for known ChatGPT MCP Events webhooks, not a general proxy.
     if h!=OPENAI_WEBHOOK_HOST or not re.fullmatch(r"/webhook/mcp-events/[A-Za-z0-9_-]{16,128}",path, re.ASCII): callback_fail("proxy_callback_not_allowed")
-    ips=[approved_public_address(i) for i in resolver(port)]
+    ips=[approved_public_address(i) for i in (resolver(port) if proxy_host=="127.0.0.1" else resolver(port,proxy_host=proxy_host))]
     conn=None
     for ip in ips:
         try:
-            conn=connector(str(ip),h,port); break
+            conn=connector(str(ip),h,port) if proxy_host=="127.0.0.1" else connector(str(ip),h,port,proxy_host=proxy_host); break
         except (OSError,http.client.HTTPException): pass
     if not conn: callback_fail("proxy_tls_unreachable")
     try:
@@ -185,9 +216,10 @@ class Service:
           CREATE TABLE IF NOT EXISTS subs(id TEXT PRIMARY KEY, owner TEXT,queue TEXT,host TEXT,creds BLOB,until REAL,verified REAL);
           CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, eid TEXT UNIQUE, at REAL);
           CREATE TABLE IF NOT EXISTS proposals(id TEXT PRIMARY KEY,eid TEXT UNIQUE,at REAL,data BLOB,read_at REAL);
+          CREATE TABLE IF NOT EXISTS proposal_reports(id TEXT PRIMARY KEY,state TEXT NOT NULL,at REAL NOT NULL,detail BLOB NOT NULL);
           CREATE TABLE IF NOT EXISTS outbox(eid TEXT,sid TEXT,state TEXT,tries INTEGER,due REAL,PRIMARY KEY(eid,sid));
         """)
-        self.callback_proxy_port=0; self.lock=threading.RLock(); self.seal=seal; self.unseal=unseal; self.sender=sender; self.now=now; self.nonce=nonce
+        self.callback_proxy_port=0; self.callback_proxy_host="127.0.0.1"; self.lock=threading.RLock(); self.seal=seal; self.unseal=unseal; self.sender=sender; self.now=now; self.nonce=nonce
     def get(self,k,default=""):
         row=self.db.execute("SELECT v FROM cfg WHERE k=?",(k,)).fetchone()
         return row[0] if row else default
@@ -279,7 +311,21 @@ class Service:
             except BaseException:
                 self.db.execute("ROLLBACK"); raise
             return {**self.proposal_status(tid),"new":True}
-    def proposal_status(self,tid):
+    def _delivered_proposal(self,tid):
+        return self.db.execute("""SELECT p.* FROM proposals p WHERE p.id=? AND EXISTS(
+            SELECT 1 FROM outbox o JOIN subs s ON s.id=o.sid
+            WHERE o.eid=p.eid AND o.tries>0 AND o.state IN ('attempting','received','pending','exhausted')
+              AND s.owner=? AND s.queue=? AND s.host=? AND s.until>?)""",
+            (tid,PRINCIPAL,PROPOSAL_QUEUE,self.get("approved"),self.now())).fetchone()
+    def _read_report(self,tid,compact=False):
+        row=self.db.execute("SELECT state,at,detail FROM proposal_reports WHERE id=?",(tid,)).fetchone()
+        if not row: return None
+        detail=json.loads(self.unseal(row["detail"]))
+        out={"state":row["state"],"updated_at":stamp(row["at"]),"reason":detail.get("reason"),"model_used":detail.get("model_used")}
+        if not compact:
+            out["summary"]=detail.get("summary"); out["result_path"]=detail.get("result_path")
+        return out
+    def proposal_status(self,tid,*,compact_report=False):
         if not isinstance(tid,str) or not PTID.fullmatch(tid): invalid()
         with self.lock:
             row=self.db.execute("SELECT id,eid,at,read_at FROM proposals WHERE id=?",(tid,)).fetchone()
@@ -288,27 +334,37 @@ class Service:
             return {"task_id":tid,"event_id":row["eid"],"local_received":True,"created_at":stamp(row["at"]),
                     "event_delivery":counts or {"not_scheduled_no_subscription":1},
                     "mcp_read_observed":row["read_at"] is not None,"mcp_first_read_at":stamp(row["read_at"]) if row["read_at"] is not None else None,
+                    "reported_status":self._read_report(tid,compact=compact_report),
                     "authorization":"requires_owner_confirmation_or_existing_scoped_approval","completion":"not_tracked"}
     def list_proposals(self,limit):
         if type(limit) is not int or not 1<=limit<=50: invalid()
         with self.lock:
             rows=self.db.execute("SELECT id FROM proposals ORDER BY at DESC,id DESC LIMIT ?",(limit,)).fetchall()
-            return {"tasks":[self.proposal_status(r[0]) for r in rows]}
+            return {"tasks":[self.proposal_status(r[0],compact_report=True) for r in rows]}
     def read_proposal(self,tid):
         with self.lock:
             # A private user account must have explicitly created a matching, verified live subscription.
             # A task that was never delivered/attempted through it remains local-only.
-            r=self.db.execute("""SELECT p.* FROM proposals p WHERE p.id=? AND EXISTS(
-                SELECT 1 FROM outbox o JOIN subs s ON s.id=o.sid
-                WHERE o.eid=p.eid AND o.tries>0 AND o.state IN ('attempting','received','pending','exhausted')
-                  AND s.owner=? AND s.queue=? AND s.host=? AND s.until>?)""",
-                (tid,PRINCIPAL,PROPOSAL_QUEUE,self.get("approved"),self.now())).fetchone()
+            r=self._delivered_proposal(tid)
             if not r: return None
             payload=json.loads(self.unseal(r["data"]))
             self.db.execute("UPDATE proposals SET read_at=COALESCE(read_at,?) WHERE id=?",(self.now(),tid))
             return {"task_id":tid,"kind":"task_proposal","source_label_verified":False,
                     "authorization":"requires_owner_confirmation_or_existing_scoped_approval",
                     "completion":"not_tracked",**payload}
+    def report_status(self,args):
+        tid,state,detail=status_report_input(args)
+        with self.lock:
+            if not self._delivered_proposal(tid): return None
+            now=self.now()
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                self.db.execute("INSERT OR REPLACE INTO proposal_reports VALUES(?,?,?,?)",(tid,state,now,self.seal(blob(detail))))
+                self.db.execute("UPDATE proposals SET read_at=COALESCE(read_at,?) WHERE id=?",(now,tid))
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK"); raise
+            return {"task_id":tid,"recorded":True,"state":state,"updated_at":stamp(now)}
 
     def step(self):
         with self.lock:
@@ -347,26 +403,32 @@ class Service:
             return True
     def status(self):
         with self.lock:
-            return {"service_version":"0.2.0","proposal_queue":PROPOSAL_QUEUE,"callback_transport":"trusted_openai_proxy" if self.callback_proxy_port else "direct","callback_proxy_port":self.callback_proxy_port or None,"callback_host":self.get("approved") or None,"requested_host":self.get("requested_host") or None,"active_subscriptions":self.db.execute("SELECT count(*) FROM subs WHERE until>? AND host=?",(self.now(),self.get("approved"))).fetchone()[0],"webhook_status":dict(self.db.execute("SELECT state,count(*) FROM outbox GROUP BY state"))}
+            return {"service_version":"0.2.0","status_reporting":True,"proposal_queue":PROPOSAL_QUEUE,"callback_transport":"trusted_openai_proxy" if self.callback_proxy_port else "direct","callback_proxy_host":self.callback_proxy_host if self.callback_proxy_port else None,"callback_proxy_port":self.callback_proxy_port or None,"callback_host":self.get("approved") or None,"requested_host":self.get("requested_host") or None,"active_subscriptions":self.db.execute("SELECT count(*) FROM subs WHERE until>? AND host=?",(self.now(),self.get("approved"))).fetchone()[0],"webhook_status":dict(self.db.execute("SELECT state,count(*) FROM outbox GROUP BY state"))}
     def rpc(self,m,p):
         if not isinstance(p,dict): invalid()
         if m=="initialize": return {"protocolVersion":VERSION,"capabilities":{"tools":{},"events":{}},"serverInfo":{"name":"Dot Task Events (private owner proposals)","version":"0.2.0"}}
         if m=="ping": return {}
         if m in ("events/list","tools/list"):
             if p.get("cursor") is not None: invalid()
-            return {"events":[CAT,PROPOSAL_CAT]} if m=="events/list" else {"tools":[TOOL,PROPOSAL_TOOL]}
+            return {"events":[CAT,PROPOSAL_CAT]} if m=="events/list" else {"tools":[TOOL,PROPOSAL_TOOL,STATUS_TOOL]}
         if m=="events/subscribe": return self.sub(p)
         if m=="events/unsubscribe": return self.unsub(p)
         if m=="tools/call":
-            a=p.get("arguments"); tid=a.get("task_id") if isinstance(a,dict) else None
-            if not isinstance(tid,str) or set(a)!={"task_id"}: invalid()
-            if p.get("name")=="get_test_task" and TID.fullmatch(tid):
-                with self.lock: found=self.db.execute("SELECT 1 FROM jobs WHERE id=?",(tid,)).fetchone()
-                record={"task_id":tid,"kind":"connectivity_probe","state":"ready"} if found else {"status":"not_found"}
-            elif p.get("name")=="get_task_proposal" and PTID.fullmatch(tid):
-                result=self.read_proposal(tid); found=result is not None
+            name=p.get("name"); a=p.get("arguments")
+            if not isinstance(a,dict): invalid()
+            if name=="report_task_status":
+                result=self.report_status(a); found=result is not None
                 record=result if found else {"status":"not_found_or_not_authorized"}
-            else: invalid()
+            else:
+                tid=a.get("task_id")
+                if not isinstance(tid,str) or set(a)!={"task_id"}: invalid()
+                if name=="get_test_task" and TID.fullmatch(tid):
+                    with self.lock: found=self.db.execute("SELECT 1 FROM jobs WHERE id=?",(tid,)).fetchone()
+                    record={"task_id":tid,"kind":"connectivity_probe","state":"ready"} if found else {"status":"not_found"}
+                elif name=="get_task_proposal" and PTID.fullmatch(tid):
+                    result=self.read_proposal(tid); found=result is not None
+                    record=result if found else {"status":"not_found_or_not_authorized"}
+                else: invalid()
             return {"content":[{"type":"text","text":blob(record).decode()}],"isError":not bool(found)}
         raise Err(-32601,"method_not_found")
 
@@ -439,12 +501,13 @@ def port_of(path):
     n=int((path/"port.txt").read_text("ascii").strip())
     if not 1<=n<=65535: raise ValueError("invalid service port")
     return n
-def serve(path,port,callback_proxy_port=0):
+def serve(path,port,callback_proxy_port=0,callback_proxy_host="127.0.0.1"):
     path.mkdir(mode=0o700,parents=True,exist_ok=True)
     if port is None: port=port_of(path) if (path/"port.txt").exists() else 0
-    http=LocalServer(("127.0.0.1",port),Handler)
     if callback_proxy_port and not 1<=callback_proxy_port<=65535: raise ValueError("invalid callback proxy port")
-    srv=Service(path/"state.sqlite",sender=(lambda url,b,h: trusted_proxy_post(url,b,h,callback_proxy_port)) if callback_proxy_port else direct_post); srv.callback_proxy_port=callback_proxy_port; http.engine=srv; http.bridge=srv.access("bridge"); http.producer=srv.access("producer")
+    if callback_proxy_port: callback_proxy_host=validate_proxy_host(callback_proxy_host)
+    http=LocalServer(("127.0.0.1",port),Handler)
+    srv=Service(path/"state.sqlite",sender=(lambda url,b,h: trusted_proxy_post(url,b,h,callback_proxy_port,proxy_host=callback_proxy_host)) if callback_proxy_port else direct_post); srv.callback_proxy_port=callback_proxy_port; srv.callback_proxy_host=callback_proxy_host; http.engine=srv; http.bridge=srv.access("bridge"); http.producer=srv.access("producer")
     (path/"port.txt").write_text(str(http.server_port),encoding="ascii")
     stop=threading.Event()
     def worker():
@@ -483,15 +546,15 @@ def local(path,route,data):
 def main():
     cli=argparse.ArgumentParser(description=__doc__); cli.add_argument("--state",type=Path,default=Path(os.getenv("LOCALAPPDATA") or Path.home())/"DotTaskEvents-Probe")
     sub=cli.add_subparsers(dest="cmd",required=True)
-    run=sub.add_parser("serve"); run.add_argument("--port",type=int); run.add_argument("--callback-proxy-port",type=int,default=0)
+    run=sub.add_parser("serve"); run.add_argument("--port",type=int); run.add_argument("--callback-proxy-port",type=int,default=0); run.add_argument("--callback-proxy-host",default="127.0.0.1")
     sub.add_parser("status")
     allow=sub.add_parser("allow-host"); allow.add_argument("host")
     sub.add_parser("disable")
     probe=sub.add_parser("emit"); probe.add_argument("task_id",nargs="?")
     # Explicit, operator-only foreground launch. Never stop, replace or register any process.
-    tc=sub.add_parser("tunnel"); tc.add_argument("--client",type=Path,required=True); tc.add_argument("--id",required=True); tc.add_argument("--control-proxy")
+    tc=sub.add_parser("tunnel"); tc.add_argument("--client",type=Path,required=True); tc.add_argument("--id",required=True); tc.add_argument("--control-proxy"); tc.add_argument("--allow-non-loopback-proxy",action="store_true")
     a=cli.parse_args()
-    if a.cmd=="serve": serve(a.state,a.port,a.callback_proxy_port); return
+    if a.cmd=="serve": serve(a.state,a.port,a.callback_proxy_port,a.callback_proxy_host); return
     if a.cmd=="tunnel":
         if not a.client.is_absolute() or a.client.name.lower()!="tunnel-client.exe" or not a.client.is_file() or not re.fullmatch(r"tunnel_[a-zA-Z0-9_-]+",a.id): raise ValueError("invalid client path or tunnel ID")
         if not sys.stdin.isatty(): raise ValueError("a local interactive terminal is required")
@@ -504,7 +567,10 @@ def main():
             env["CONTROL_PLANE_API_KEY"]=runtime
         if a.control_proxy:
             proxy=urlsplit(a.control_proxy)
-            if proxy.scheme!="http" or proxy.hostname!="127.0.0.1" or not proxy.port or proxy.path or proxy.query or proxy.fragment or proxy.username or proxy.password: raise ValueError("expected a local HTTP control-plane proxy")
+            if proxy.scheme!="http" or not proxy.hostname or not proxy.port or proxy.path or proxy.query or proxy.fragment or proxy.username or proxy.password: raise ValueError("expected an HTTP control-plane proxy URL (http://host:port)")
+            if proxy.hostname!="127.0.0.1":
+                if not a.allow_non_loopback_proxy: raise ValueError("expected a local HTTP control-plane proxy (pass --allow-non-loopback-proxy for explicit LAN proxy IP)")
+                validate_proxy_host(proxy.hostname)
             env["CONTROL_PLANE_HTTP_PROXY"]=a.control_proxy
         args=[str(a.client),"run","--control-plane.tunnel-id="+a.id,"--control-plane.api-key=env:CONTROL_PLANE_API_KEY","--mcp.server-url=http://127.0.0.1:"+str(n)+"/mcp","--mcp.extra-headers=X-Dot-Bridge: env:DOT_EVENT_BRIDGE_KEY","--mcp.oauth-discovery=disabled"]
         print("Only proceed after stopping the original client for this tunnel. Type SWITCH to start the replacement:")

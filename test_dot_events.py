@@ -36,7 +36,7 @@ class EventTests(unittest.TestCase):
         c=self.s.rpc("initialize",{})
         self.assertEqual(c["protocolVersion"],"2025-03-26"); self.assertEqual(set(c["capabilities"]),{"tools","events"})
         self.assertEqual([e["name"] for e in self.s.rpc("events/list",{})["events"]],["job.ready","task.proposed"])
-        self.assertEqual([t["name"] for t in self.s.rpc("tools/list",{})["tools"]],["get_test_task","get_task_proposal"])
+        self.assertEqual([t["name"] for t in self.s.rpc("tools/list",{})["tools"]],["get_test_task","get_task_proposal","report_task_status"])
         with self.assertRaises(d.Err): self.s.rpc("tools/call",{"name":"run_shell","arguments":{}})
     def test_fail_closed_and_do_not_echo_credentials(self):
         with self.assertRaises(d.Err) as ctx: self.s.sub(p())
@@ -229,6 +229,14 @@ class ProxyTests(unittest.TestCase):
         with self.assertRaises(d.Err):d.trusted_proxy_post(url,b"{}",{},8888,lambda _:["8.8.8.8","198.18.0.2"],connect)
         connect.assert_not_called()
 
+    def test_validate_proxy_host_accepts_loopback_and_lan_rejects_invalid(self):
+        self.assertEqual(d.validate_proxy_host("127.0.0.1"),"127.0.0.1")
+        self.assertEqual(d.validate_proxy_host("192.168.1.10"),"192.168.1.10")
+        for bad in ("","0.0.0.0","224.0.0.1","example.com"," 127.0.0.1 "):
+            with self.assertRaises(d.Err) as ctx:
+                d.validate_proxy_host(bad)
+            self.assertEqual(ctx.exception.reason,"invalid_proxy_host")
+
 
 class ProposalTests(unittest.TestCase):
     URL="https://connectors.api.openai.com/webhook/mcp-events/"+"a"*32
@@ -302,6 +310,73 @@ class ProposalTests(unittest.TestCase):
         self.s.probe("probe-00112233"); self.assertFalse(self.s.step())
         a=self.submit()
         self.assertTrue(self.s.step()); self.assertEqual(self.rx.msg[-1][0]["name"],d.PROPOSAL_EVENT)
+
+    def test_report_task_status_lifecycle_encryption_and_bounds(self):
+        tools={t["name"]:t for t in self.s.rpc("tools/list",{})["tools"]}
+        self.assertIn("report_task_status",tools)
+        self.assertEqual(tools["report_task_status"]["annotations"],{"readOnlyHint":False,"destructiveHint":False,"idempotentHint":True,"openWorldHint":False})
+        self.assertTrue(self.s.status()["status_reporting"])
+
+        # Local-only proposal (no active subscription) cannot receive status reports.
+        local_only=self.submit(key="status-local-001",description="local only",source="anti")
+        denied=self.s.rpc("tools/call",{"name":"report_task_status","arguments":{"task_id":local_only["task_id"],"state":"running"}})
+        self.assertTrue(denied["isError"])
+        self.assertIsNone(self.s.proposal_status(local_only["task_id"])["reported_status"])
+
+        # Subscribe, emit, deliver, then report transitions.
+        self.s.allow(self.HOST); self.s.sub(self.params())
+        prop=self.submit(key="status-live-001",description="review plan",source="anti")
+        tid=prop["task_id"]
+        self.assertIsNone(prop["reported_status"])
+        self.assertTrue(self.s.step())
+
+        r1=self.s.rpc("tools/call",{"name":"report_task_status","arguments":{"task_id":tid,"state":"needs_approval","reason":"outside repo_root","summary":"waiting for owner approval"}})
+        self.assertFalse(r1["isError"])
+        body1=json.loads(r1["content"][0]["text"])
+        self.assertTrue(body1["recorded"]); self.assertEqual(body1["state"],"needs_approval")
+
+        # Raw SQLite detail blob must be encrypted (sealed).
+        raw_blob=self.s.db.execute("SELECT detail FROM proposal_reports WHERE id=?",(tid,)).fetchone()[0]
+        self.assertNotIn(b"outside repo_root",raw_blob)
+        self.assertNotIn(b"waiting for owner approval",raw_blob)
+
+        st=self.s.proposal_status(tid)
+        self.assertTrue(st["mcp_read_observed"])
+        self.assertEqual(st["reported_status"]["state"],"needs_approval")
+        self.assertEqual(st["reported_status"]["reason"],"outside repo_root")
+        self.assertEqual(st["reported_status"]["summary"],"waiting for owner approval")
+
+        # Compact list view omits summary/result_path to keep 50-task lists safely under 64 KB.
+        listed=self.s.list_proposals(5)["tasks"][0]
+        self.assertEqual(listed["task_id"],tid)
+        self.assertEqual(listed["reported_status"]["state"],"needs_approval")
+        self.assertEqual(listed["reported_status"]["reason"],"outside repo_root")
+        self.assertNotIn("summary",listed["reported_status"])
+
+        # Subsequent state transition overwrites cleanly and survives service restart.
+        r2=self.s.rpc("tools/call",{"name":"report_task_status","arguments":{"task_id":tid,"state":"completed","summary":"review written","result_path":r"D:\work\out\02.md","model_used":"GPT-6.2 Astra Max"}})
+        self.assertFalse(r2["isError"])
+        self.s.db.close(); self.s=d.Service(self.db,seal,unseal,self.rx,now=lambda:self.now)
+        st2=self.s.proposal_status(tid)
+        self.assertEqual(st2["reported_status"]["state"],"completed")
+        self.assertEqual(st2["reported_status"]["result_path"],r"D:\work\out\02.md")
+        self.assertEqual(st2["reported_status"]["model_used"],"GPT-6.2 Astra Max")
+
+        # Reject invalid state, unknown extra field, control char, and oversized reason.
+        for bad in (
+            {"task_id":tid,"state":"unknown"},
+            {"task_id":tid,"state":"running","extra":"nope"},
+            {"task_id":tid,"state":"blocked","reason":"bad\x00char"},
+            {"task_id":tid,"state":"blocked","reason":"x"*300},
+        ):
+            with self.assertRaises(d.Err) as ctx:
+                self.s.rpc("tools/call",{"name":"report_task_status","arguments":bad})
+            self.assertEqual(ctx.exception.code,-32602)
+
+        # Unsubscribe revokes further status reports.
+        self.s.unsub(self.params())
+        revoked=self.s.rpc("tools/call",{"name":"report_task_status","arguments":{"task_id":tid,"state":"failed"}})
+        self.assertTrue(revoked["isError"])
 
 @unittest.skipUnless(os.name=="nt","Windows installation test")
 class WindowsDotTaskCLI(unittest.TestCase):
